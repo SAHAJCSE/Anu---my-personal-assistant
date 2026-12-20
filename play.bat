@@ -1,2 +1,2 @@
 @echo off
-python play_youtube.py %1
+"%~dp0.venv\Scripts\python.exe" "%~dp0play_youtube.py" "%~1"

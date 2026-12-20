@@ -152,6 +152,25 @@ class CommandParser:
             spd = float(m.group(1))
             return Command(intent="set_speech_speed", mode="absolute", query=f"{spd:.2f}".rstrip("0").rstrip(".") if spd not in (1.0, 2.0) else f"{spd:.1f}", raw=raw_text)
 
+        # -------------------------------------------------- 0c. Local Long-Term Memory Commands
+        m = re.match(r"remember\s+(?:that\s+)?(.+)", cleaned, flags=re.I)
+        if m and len(m.group(1).strip()) >= 4:
+            return Command(intent="memory_save", mode="action", query=m.group(1).strip(), raw=raw_text)
+        m = re.match(r"(?:what\s+do\s+you\s+remember\s+about|recall|search\s+(?:my\s+)?memor(?:y|ies)\s+(?:about|for))\s+(.+)", cleaned, flags=re.I)
+        if m:
+            return Command(intent="memory_search", mode="query", query=m.group(1).strip(" ?."), raw=raw_text)
+        if re.fullmatch(r"(?:show|list|view)\s+(?:my\s+)?(?:saved\s+)?memor(?:y|ies)|what\s+do\s+you\s+remember", norm):
+            return Command(intent="memory_list", mode="query", raw=raw_text)
+        if re.fullmatch(r"export\s+(?:my\s+)?memor(?:y|ies)|backup\s+(?:my\s+)?memor(?:y|ies)", norm):
+            return Command(intent="memory_export", mode="action", raw=raw_text)
+        if re.fullmatch(r"(?:disable|turn\s+off|pause)\s+(?:auto\s+)?memory", norm):
+            return Command(intent="memory_toggle", mode="state", enabled=False, raw=raw_text)
+        if re.fullmatch(r"(?:enable|turn\s+on|resume)\s+(?:auto\s+)?memory", norm):
+            return Command(intent="memory_toggle", mode="state", enabled=True, raw=raw_text)
+        m = re.match(r"forget\s+(?:my\s+|that\s+)?(.+)", cleaned, flags=re.I)
+        if m and len(m.group(1).strip()) >= 3:
+            return Command(intent="memory_forget", mode="action", query=m.group(1).strip(" ."), raw=raw_text)
+
         # -------------------------------------------------- 1. Volume
         if re.search(r"\b(what(?:'s| is).*volume|current volume|volume kitna|kitna volume)\b", norm):
             return Command(intent="get_volume", mode="query", raw=raw_text)
@@ -416,6 +435,14 @@ class CommandEngine:
                 True, intent, "Updating speaking speed.",
                 kind="speech_speed",
                 data={"mode": cmd.mode, "value": cmd.query, "delta": cmd.delta},
+            )
+
+        # --- Local Memory Commands (handled live by controller with MemoryEngine)
+        if intent in ("memory_save", "memory_search", "memory_list", "memory_export", "memory_toggle", "memory_forget"):
+            return ExecutionResult(
+                True, intent, "Updating memory.",
+                kind="memory",
+                data={"query": cmd.query, "enabled": cmd.enabled},
             )
 
         # --- Volume

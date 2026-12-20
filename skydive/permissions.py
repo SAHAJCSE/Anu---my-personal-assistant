@@ -12,25 +12,37 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 SENSITIVE_NAMES = {
-    ".env", "id_rsa", "id_ed25519", ".npmrc", ".pypirc", ".netrc",
-    "credentials", "credentials.json", "known_hosts", "authorized_keys",
+    ".env", ".env.local", ".env.production", ".env.development", ".env.staging",
+    "id_rsa", "id_ed25519", "id_ecdsa", ".npmrc", ".pypirc", ".netrc",
+    "credentials", "credentials.json", "credentials.yaml", "credentials.yml",
+    "secrets.json", "secrets.yaml", "token.json", "known_hosts", "authorized_keys",
+    "skydive.db", "cookies", "login data", "web data", "local state",
 }
-SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud"}
+SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
+SENSITIVE_PART_PAIRS = {(".config", "gcloud"), (".git", "config")}
 SENSITIVE_HINTS = ("password", "passwd", "secret", "wallet", "seed_phrase", "private_key", "otp")
 
 
 def check_path(path: str | Path, allowed_dirs: Iterable[Path]) -> tuple[Path | None, str]:
     """Return (resolved_path, "") if access is OK, else (None, reason)."""
+    raw = str(path or "")
+    if not raw or "\x00" in raw:
+        return None, "invalid path"
     try:
-        p = Path(path).expanduser().resolve()
+        p = Path(raw).expanduser().resolve()
     except Exception as e:  # pragma: no cover
         return None, f"bad path: {e}"
     if not any(p == d or d in p.parents for d in allowed_dirs):
         return None, f"{p} is outside the allowed folders (set SKYDIVE_ALLOWED_DIRS)"
-    low_parts = {part.lower() for part in p.parts}
-    if p.name.lower() in SENSITIVE_NAMES or low_parts & SENSITIVE_PARTS:
+    low_parts_list = [part.lower() for part in p.parts]
+    low_parts = set(low_parts_list)
+    low_name = p.name.lower()
+    if low_name in SENSITIVE_NAMES or low_name.startswith(".env.") or (low_parts & SENSITIVE_PARTS):
         return None, "sensitive file/folder - blocked"
-    if any(h in p.name.lower() for h in SENSITIVE_HINTS):
+    for a, b in SENSITIVE_PART_PAIRS:
+        if any(low_parts_list[i] == a and low_parts_list[i + 1] == b for i in range(len(low_parts_list) - 1)):
+            return None, "sensitive file/folder - blocked"
+    if any(h in low_name for h in SENSITIVE_HINTS):
         return None, "file name looks sensitive - blocked"
     return p, ""
 
@@ -40,6 +52,10 @@ DESTRUCTIVE_BINARIES = {
     "rm", "rmdir", "del", "erase", "rd", "format", "mkfs", "dd", "shred", "wipe",
     "shutdown", "reboot", "halt", "poweroff", "diskpart", "fdisk", "sudo", "su",
     "chown", "kill", "killall", "taskkill", "reg", "regedit", "runas",
+    # Windows shells & high-risk LOLBins (prevent indirect bypasses when auto_approve=True)
+    "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32",
+    "regsvr32", "certutil", "bitsadmin", "icacls", "takeown", "schtasks", "sc",
+    "netsh", "bcdedit", "vssadmin", "cipher", "wmic",
 }
 DESTRUCTIVE_PATTERNS = [
     re.compile(r"\bgit\s+reset\s+--hard\b"),
@@ -50,7 +66,7 @@ DESTRUCTIVE_PATTERNS = [
     re.compile(r"\bnpm\s+(unpublish|publish)\b"),
     re.compile(r"\bdrop\s+(table|database)\b", re.I),
 ]
-SHELL_OPERATORS = re.compile(r"[|;&><`]|\$\(")
+SHELL_OPERATORS = re.compile(r"[|;&><`^\r\n\x00]|\$\(|%[^%\s]+%")
 SAFE_PREFIXES = [
     ("git", "status"), ("git", "log"), ("git", "branch"), ("git", "remote"),
     ("ls",), ("dir",), ("pwd",), ("whoami",), ("date",), ("echo",),
@@ -61,25 +77,39 @@ SAFE_PREFIXES = [
 ]
 
 
+def _binary_basename(token: str) -> str:
+    """Extract lowercase executable name without directory prefix or .exe/.cmd/.bat suffix."""
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com", ".ps1"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    return name
+
+
 def classify_command(command: str) -> tuple[str, str]:
     """Return ("blocked"|"safe"|"confirm", reason)."""
     command = command.strip()
     if not command:
         return "blocked", "empty command"
     if SHELL_OPERATORS.search(command):
-        return "blocked", "shell operators (| ; & > < ` $()) are not supported - run one plain command at a time"
+        return "blocked", "shell operators (| ; & > < ` ^ $() newlines %VAR%) are not supported - run one plain command at a time"
     try:
+        # Preserve Windows backslashes when inspecting executable path!
+        raw_tokens = shlex.split(command, posix=False)
         tokens = shlex.split(command, posix=True)
     except ValueError as e:
         return "blocked", f"cannot parse command: {e}"
-    if not tokens:
+    if not tokens or not raw_tokens:
         return "blocked", "empty command"
-    if tokens[0].lower().removesuffix(".exe") in DESTRUCTIVE_BINARIES:
-        return "blocked", f"'{tokens[0]}' is a destructive command - SKYDIVE will not run it"
+    first_raw = raw_tokens[0].strip('"\'')
+    base_bin = _binary_basename(first_raw)
+    if base_bin in DESTRUCTIVE_BINARIES or _binary_basename(tokens[0]) in DESTRUCTIVE_BINARIES:
+        return "blocked", f"'{first_raw}' is a restricted/destructive command - SKYDIVE will not run it"
     for pat in DESTRUCTIVE_PATTERNS:
         if pat.search(command):
             return "blocked", "destructive operation - SKYDIVE will not run it"
-    low = [t.lower() for t in tokens]
+    low = [base_bin] + [t.lower() for t in tokens[1:]]
     for prefix in SAFE_PREFIXES:
         if tuple(low[: len(prefix)]) == prefix:
             return "safe", ""

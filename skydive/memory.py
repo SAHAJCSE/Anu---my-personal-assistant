@@ -8,11 +8,19 @@ import time
 from pathlib import Path
 
 SECRET_PATTERNS = [
-    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"gh[pous]_[A-Za-z0-9]{20,}"),
+    re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}"),     # Anthropic
+    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),         # OpenAI / DeepSeek / generic sk-
+    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),        # Google API key
+    re.compile(r"AQ\.[0-9A-Za-z_\-]{25,}"),        # Google Gemini AQ. key
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),           # Groq
+    re.compile(r"gh[pous]_[A-Za-z0-9]{20,}"),      # GitHub classic tokens
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),   # GitHub fine-grained tokens
+    re.compile(r"AKIA[0-9A-Z]{16}"),               # AWS access key
+    re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),  # Slack tokens
+    re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWT
     re.compile(r"(?i)\b(password|passwd|pwd|api[_ -]?key|secret|token|otp|pin|cvv)\b\s*(is|=|:)\s*\S+"),
-    re.compile(r"\b\d{13,19}\b"),             # card-like numbers
-    re.compile(r"\b\d{4}\s\d{4}\s\d{4}\b"),   # 12-digit government-ID-like numbers
+    re.compile(r"\b\d{13,19}\b"),                  # card-like numbers
+    re.compile(r"\b\d{4}\s\d{4}\s\d{4}\b"),        # 12-digit government-ID-like numbers
 ]
 
 
@@ -24,6 +32,14 @@ def reject_secrets(text: str) -> None:
     for pat in SECRET_PATTERNS:
         if pat.search(text):
             raise SecretRejected("looks like a secret/ID number - SKYDIVE never stores those")
+
+
+def redact_secrets(text: str) -> str:
+    """Replace any secret-like substring with [REDACTED] (safe for chat logs, errors, and captions)."""
+    out = text or ""
+    for pat in SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
 
 
 SCHEMA = """
@@ -52,6 +68,8 @@ class Memory:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        from .memory_engine import MemoryEngine
+        self.engine = MemoryEngine(self.path, conn=self.db, lock=self._lock)
 
     def _rows(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
@@ -69,12 +87,23 @@ class Memory:
         if not content:
             raise ValueError("empty fact")
         reject_secrets(content)
+        cat = category.strip().lower() or "general"
         self._exec("INSERT OR IGNORE INTO facts(category, content, created) VALUES(?,?,?)",
-                   (category.strip().lower() or "general", content, time.time()))
-        return self._rows("SELECT id FROM facts WHERE category=? AND content=?",
-                          (category.strip().lower() or "general", content))[0]["id"]
+                   (cat, content, time.time()))
+        fid = self._rows("SELECT id FROM facts WHERE category=? AND content=?",
+                         (cat, content))[0]["id"]
+        if hasattr(self, "engine"):
+            try:
+                self.engine.save(content=content, category=cat, importance=0.8, confidence=0.9, source="manual")
+            except (SecretRejected, ValueError):
+                pass
+        return fid
 
     def recall(self, query: str | None = None, category: str | None = None, limit: int = 20) -> list[dict]:
+        if hasattr(self, "engine"):
+            hits = self.engine.retrieve(query=query or "", limit=limit, category=category, update_access=False)
+            if hits:
+                return [{"id": h["id"], "category": h["category"], "content": h["content"]} for h in hits]
         sql, args, where = "SELECT id, category, content FROM facts", [], []
         if category:
             where.append("category=?"); args.append(category.lower())
@@ -85,7 +114,12 @@ class Memory:
         return self._rows(sql + " ORDER BY id DESC LIMIT ?", tuple(args + [limit]))
 
     def forget(self, fact_id: int) -> bool:
-        return self._exec("DELETE FROM facts WHERE id=?", (fact_id,)).rowcount > 0
+        deleted_legacy = self._exec("DELETE FROM facts WHERE id=?", (fact_id,)).rowcount > 0
+        deleted_mem = False
+        if hasattr(self, "engine"):
+            res = self.engine.delete(fact_id)
+            deleted_mem = bool(res.get("ok") and res.get("verified"))
+        return deleted_legacy or deleted_mem
 
     # ---- projects / learning goals
     def upsert_project(self, name: str, kind: str | None = None, status: str | None = None,
@@ -110,6 +144,9 @@ class Memory:
 
     # ---- tasks
     def add_task(self, title: str, due: str | None = None) -> int:
+        reject_secrets(title)
+        if due:
+            reject_secrets(due)
         return self._exec("INSERT INTO tasks(title, due, created) VALUES(?,?,?)",
                           (title.strip(), due, time.time())).lastrowid
 
@@ -124,6 +161,7 @@ class Memory:
 
     # ---- reminders
     def add_reminder(self, text: str, due_ts: float) -> int:
+        reject_secrets(text)
         return self._exec("INSERT INTO reminders(text, due_ts) VALUES(?,?)", (text.strip(), due_ts)).lastrowid
 
     def due_reminders(self, now: float | None = None) -> list[dict]:
@@ -138,7 +176,8 @@ class Memory:
 
     # ---- chat log (short recap carried across sessions)
     def log_message(self, role: str, content: str) -> None:
-        self._exec("INSERT INTO messages(ts, role, content) VALUES(?,?,?)", (time.time(), role, content[:4000]))
+        safe = redact_secrets(content[:4000])
+        self._exec("INSERT INTO messages(ts, role, content) VALUES(?,?,?)", (time.time(), role, safe))
 
     def recent_messages(self, n: int = 6) -> list[dict]:
         return list(reversed(self._rows("SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (n,))))

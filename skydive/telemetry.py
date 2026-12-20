@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 LOG_PATH = Path(__file__).resolve().parent.parent / "data" / "anu_metrics.log"
+MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB cap with simple rotation
 
 
 def new_request_id() -> str:
@@ -42,9 +43,13 @@ class LatencyTracker:
         if self._log_to_file and stage != "intent.route":
             rec = {"ts": round(time.time(), 3), "req_id": req_id, "stage": stage, "ms": ms}
             if extra:
-                rec.update(extra)
+                # Never write free-text search queries to persistent metrics logs
+                rec.update({k: v for k, v in extra.items() if k != "query"})
             try:
                 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                if LOG_PATH.exists() and LOG_PATH.stat().st_size > MAX_LOG_BYTES:
+                    bak = LOG_PATH.with_suffix(".log.old")
+                    LOG_PATH.replace(bak)
                 with LOG_PATH.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec) + "\n")
             except OSError:

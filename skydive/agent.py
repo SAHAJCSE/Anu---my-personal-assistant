@@ -24,7 +24,9 @@ class Agent:
         p.trim(self.ctx.settings.history_messages)
         p.add_user(user_text)
         self.ctx.memory.log_message("user", user_text)
-        return self._run_loop(on_text=on_text, on_tool=on_tool)
+        if hasattr(self.ctx.memory, "engine"):
+            self.ctx.memory.engine.extract_async(user_text, source="chat")
+        return self._run_loop(on_text=on_text, on_tool=on_tool, user_query=user_text)
 
     def chat_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav",
                    on_text: Callable[[str], None] | None = None,
@@ -46,9 +48,10 @@ class Agent:
         return self._run_loop(on_text=on_text, on_tool=on_tool)
 
     def _run_loop(self, on_text: Callable[[str], None] | None = None,
-                  on_tool: Callable[[str, dict], None] | None = None) -> str:
+                  on_tool: Callable[[str, dict], None] | None = None,
+                  user_query: str = "") -> str:
         p = self.provider
-        system = build_system_prompt(self.ctx, self.recap)
+        system = build_system_prompt(self.ctx, self.recap, user_query=user_query)
         final = ""
         ran_tool = False
         for _ in range(self.ctx.settings.max_tool_steps):

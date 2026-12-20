@@ -11,12 +11,25 @@ import collections
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .telemetry import tracker
 from .tools.desktop import open_url_in_browser
 
 _CACHE_TTL_SEC = 900.0  # 15 minutes
 _MAX_CACHE = 40
+_MAX_QUERY_LEN = 200
+_ALLOWED_YT_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"}
+
+
+def _is_safe_http_url(url: str) -> bool:
+    p = urlparse((url or "").strip())
+    return p.scheme in ("http", "https") and bool(p.netloc) and not any(c in url for c in ("\r", "\n"))
+
+
+def _is_safe_youtube_url(url: str) -> bool:
+    p = urlparse((url or "").strip())
+    return p.scheme == "https" and (p.hostname or "").lower() in _ALLOWED_YT_HOSTS and not any(c in url for c in ("\r", "\n"))
 
 
 class YouTubeMusicService:
@@ -122,7 +135,7 @@ class YouTubeMusicService:
     # ------------------------------------------------------------------ Playback
     def play_query(self, query: str, req_id: str = "", default_browser: str = "brave") -> dict[str, Any]:
         """Search YouTube and immediately start playing the first valid result in background."""
-        clean_q = (query or "").strip()
+        clean_q = (query or "").strip()[:_MAX_QUERY_LEN]
         if not clean_q:
             return {"ok": False, "error": "Empty music query."}
 
@@ -171,8 +184,10 @@ class YouTubeMusicService:
         for idx in range(start_idx, len(results)):
             item = results[idx]
             try:
+                if not _is_safe_youtube_url(item["watch_url"]):
+                    continue
                 stream_url = self._resolve_audio_url(item["watch_url"], req_id=req_id)
-                if not stream_url:
+                if not stream_url or not _is_safe_http_url(stream_url):
                     continue
                 with self._lock:
                     if gen != self._gen:
@@ -210,6 +225,8 @@ class YouTubeMusicService:
 
         # Fallback: launch direct video watch URL (never search page) in Brave
         first = results[start_idx]
+        if not _is_safe_youtube_url(first["watch_url"]):
+            return {"ok": False, "error": f"Blocked unsafe playback URL: {last_err}"}
         try:
             open_url_in_browser(first["watch_url"], default_browser)
             with self._lock:

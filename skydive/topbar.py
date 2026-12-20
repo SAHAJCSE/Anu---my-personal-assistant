@@ -819,6 +819,8 @@ class AnuFloatingUI:
                                           lambda v: self.ctrl.set_pref("wake_word", v))
         self._sw_hf = self._setting_row(p, "Hands-Free Mode (Continuous)", self.ctrl.hands_free,
                                         lambda v: self.ctrl.toggle_hands_free(v))
+        self._sw_mem = self._setting_row(p, "Auto-Memory (Local SQLite)", self.ctrl.auto_memory,
+                                         lambda v: self.ctrl.set_pref("auto_memory", v))
         tk.Frame(p, bg=PILL_LINE, height=1).pack(fill="x", pady=6)
 
         tk.Label(p, text="Appearance", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 2))
@@ -1090,6 +1092,8 @@ class AnuFloatingUI:
                         self._sw_hf.set(self.ctrl.hands_free)
                     if hasattr(self, "_sw_wake"):
                         self._sw_wake.set(self.ctrl.wake_word_enabled)
+                    if hasattr(self, "_sw_mem"):
+                        self._sw_mem.set(self.ctrl.auto_memory)
                     if hasattr(self, "_speed_var"):
                         cur_spd = next(
                             (lbl for lbl, val, _ in SPEED_PRESETS if abs(val - self.ctrl.tts_speed) < 0.05),

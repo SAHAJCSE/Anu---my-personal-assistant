@@ -21,10 +21,15 @@ def _dirs(raw: str) -> list[Path]:
     return out
 
 
+import re
+
+
 def save_env_value(key: str, value: str, path: Path | None = None) -> None:
-    """Safely insert or update a single KEY=VALUE line in .env and os.environ."""
+    """Safely insert or update a single KEY=VALUE line in .env atomically and update os.environ."""
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key or ""):
+        raise ValueError(f"Invalid env key name: {key!r}")
     env_file = path or ENV_PATH
-    clean_val = value.replace("\r", "").replace("\n", "").strip()
+    clean_val = value.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
     lines = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
     updated = False
     new_lines: list[str] = []
@@ -36,7 +41,17 @@ def save_env_value(key: str, value: str, path: Path | None = None) -> None:
             new_lines.append(line)
     if not updated:
         new_lines.append(f"{key}={clean_val}")
-    env_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp = env_file.with_suffix(env_file.suffix + ".tmp")
+    try:
+        tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        tmp.replace(env_file)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
     os.environ[key] = clean_val
 
 

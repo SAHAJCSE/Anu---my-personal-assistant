@@ -18,12 +18,14 @@ def run() -> int:
     bad += sys.version_info < (3, 10)
 
     try:
+        from .memory import redact_secrets
         from .providers import make_provider
         prov = make_provider(settings)
-        model = settings.gemini_model if settings.provider == "gemini" else settings.anthropic_model
+        model = settings.get_model(settings.provider) or prov.model
         _line(True, f"{settings.provider} API ({model})", f"replied: {prov.ping()!r}")
     except Exception as e:
-        _line(False, f"{settings.provider} API", f"{type(e).__name__}: {str(e)[:200]}")
+        from .memory import redact_secrets
+        _line(False, f"{settings.provider} API", f"{type(e).__name__}: {redact_secrets(str(e))[:200]}")
         bad += 1
 
     for d in settings.allowed_dirs:

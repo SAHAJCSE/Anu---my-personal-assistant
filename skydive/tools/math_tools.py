@@ -35,20 +35,37 @@ _FUNCS = {
 }
 
 
-def _eval_node(node: ast.AST) -> float:
+_MAX_EXPR_LEN = 200
+_MAX_DEPTH = 24
+_MAX_MAG = 1e15
+
+
+def _eval_node(node: ast.AST, depth: int = 0) -> float:
+    if depth > _MAX_DEPTH:
+        raise ValueError("expression nested too deeply")
     if isinstance(node, ast.Expression):
-        return _eval_node(node.body)
+        return _eval_node(node.body, depth + 1)
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-        left, right = _eval_node(node.left), _eval_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-            raise ValueError("exponent too large")
-        return _BIN_OPS[type(node.op)](left, right)
+        left = _eval_node(node.left, depth + 1)
+        right = _eval_node(node.right, depth + 1)
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 100 or abs(left) > 1e6:
+                raise ValueError("exponent or base too large")
+            # Guard against huge integer overflow via float log bound
+            if left != 0 and right > 0 and (right * math.log10(abs(left))) > 15:
+                raise ValueError("power result too large")
+        val = _BIN_OPS[type(node.op)](left, right)
+        if isinstance(val, (int, float)) and (math.isinf(val) or abs(val) > _MAX_MAG):
+            raise ValueError("result too large")
+        return val
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return _UNARY_OPS[type(node.op)](_eval_node(node.operand))
+        return _UNARY_OPS[type(node.op)](_eval_node(node.operand, depth + 1))
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS:
-        args = [_eval_node(a) for a in node.args]
+        if len(node.args) > 2:
+            raise ValueError("too many arguments")
+        args = [_eval_node(a, depth + 1) for a in node.args]
         return _FUNCS[node.func.id](*args)
     if isinstance(node, ast.Name) and node.id in ("pi", "e"):
         return math.pi if node.id == "pi" else math.e
@@ -77,6 +94,8 @@ def _fmt(val: float) -> str:
 )
 def calculate(ctx, expression: str) -> str:
     try:
+        if len(expression or "") > _MAX_EXPR_LEN:
+            return "ERROR: expression too long"
         norm = _normalize(expression)
         tree = ast.parse(norm, mode="eval")
         val = _eval_node(tree)

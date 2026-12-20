@@ -216,9 +216,14 @@ $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Coll
 """
 
 
+_ALLOWED_RADIO_KINDS = {"WiFi", "Bluetooth"}
+
+
 def _winrt_get_radio(kind: str) -> dict[str, Any]:
     if not sys.platform.startswith("win"):
         return {"ok": False, "error": f"{kind} radio control is only supported on Windows."}
+    if kind not in _ALLOWED_RADIO_KINDS:
+        return {"ok": False, "error": f"Unsupported radio kind '{kind}'."}
     ps = _WINRT_RADIO_PREAMBLE + f"""
 $r = $radios | Where-Object {{ $_.Kind.ToString() -eq '{kind}' }} | Select-Object -First 1
 if (-not $r) {{ Write-Output 'MISSING'; exit 0 }}
@@ -241,6 +246,8 @@ Write-Output "$($r.Name)|$($r.State)"
 def _winrt_set_radio(kind: str, enabled: bool) -> dict[str, Any]:
     if not sys.platform.startswith("win"):
         return {"ok": False, "error": f"{kind} radio control is only supported on Windows."}
+    if kind not in _ALLOWED_RADIO_KINDS:
+        return {"ok": False, "error": f"Unsupported radio kind '{kind}'."}
     target_state = "On" if enabled else "Off"
     ps = _WINRT_RADIO_PREAMBLE + f"""
 $access = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
@@ -296,7 +303,7 @@ def set_wifi(enabled: bool, req_id: str = "") -> dict[str, Any]:
 
 def connect_wifi(ssid: str, req_id: str = "") -> dict[str, Any]:
     clean = (ssid or "").strip()
-    if not clean or re.search(r'[|;&><`"\n\r]', clean):
+    if not clean or len(clean) > 32 or re.search(r'[|;&><`^%"\n\r\x00]', clean) or clean.startswith("-"):
         return {"ok": False, "error": "Invalid Wi-Fi network name."}
     with tracker.measure("system_api.connect_wifi", req_id=req_id):
         try:

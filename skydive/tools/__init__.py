@@ -44,10 +44,13 @@ def run(name: str, ctx, args: dict) -> str:
     t = REGISTRY.get(name)
     if not t:
         return f"ERROR: unknown tool '{name}'"
+    if args is not None and not isinstance(args, dict):
+        return f"ERROR: bad arguments for {name}: expected object"
     try:
         out = str(t.fn(ctx, **(args or {})))
     except TypeError as e:
         return f"ERROR: bad arguments for {name}: {e}"
     except Exception as e:  # never crash the agent loop
-        return f"ERROR: {type(e).__name__}: {e}"
+        from ..memory import redact_secrets
+        return f"ERROR: {type(e).__name__}: {redact_secrets(str(e))}"
     return out if len(out) <= MAX_RESULT_CHARS else out[:MAX_RESULT_CHARS] + "\n...[truncated]"

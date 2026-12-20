@@ -214,6 +214,7 @@ class AgentController:
         self.voice_out = True
         self.barge_in = False
         self.auto_approve = True
+        self.auto_memory = True
         self.language = "hinglish"
         self.whisper_model = "base"
         self.tts_voice = "en-US-AnaNeural"
@@ -272,6 +273,7 @@ class AgentController:
 
             # Load persisted preferences
             self.auto_approve = (mem.get_meta("approvals") or self.settings.approvals) == "off"
+            self.auto_memory = mem.engine.is_auto_memory_enabled() if hasattr(mem, "engine") else True
             self.language = (mem.get_meta("language") or getattr(self.settings, "language", "hinglish")).lower()
             if self.language not in ("english", "hinglish"):
                 self.language = "hinglish"
@@ -820,7 +822,8 @@ class AgentController:
                     self._run_agent_audio(seq, wav_bytes, done_ev)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
-                msg = f"{type(e).__name__}: {str(e)[:140]}"
+                from .memory import redact_secrets
+                msg = f"{type(e).__name__}: {redact_secrets(str(e))[:140]}"
                 self._emit("error", msg)
         finally:
             if barge:
@@ -877,6 +880,9 @@ class AgentController:
                 res = self.engine.try_execute(text, req_id=rid, target=target)
             if seq != self._turn_seq or self._cancel_ev.is_set() or res is None:
                 return
+            if res.kind == "memory":
+                self._handle_memory_command(res.intent, res.data)
+                return
             if res.kind == "speech_speed":
                 mode = res.data.get("mode")
                 if mode == "absolute":
@@ -910,12 +916,76 @@ class AgentController:
                 self.speak(res.message)
         except Exception as e:
             if seq == self._turn_seq and not self._cancel_ev.is_set():
-                self._emit("error", f"{type(e).__name__}: {str(e)[:120]}")
+                from .memory import redact_secrets
+                self._emit("error", f"{type(e).__name__}: {redact_secrets(str(e))[:120]}")
         finally:
             if seq == self._turn_seq:
                 self.busy = False
             if done_ev:
                 done_ev.set()
+
+    def _handle_memory_command(self, intent: str, data: dict[str, Any]) -> None:
+        if not self.mem or not hasattr(self.mem, "engine"):
+            self._emit("error", "Local memory is not ready yet.")
+            return
+        eng = self.mem.engine
+        q = str(data.get("query") or "").strip()
+        try:
+            if intent == "memory_save":
+                r = eng.save(content=q, importance=0.82, confidence=0.92, source="voice_or_text")
+                st = "Already remembered" if r["status"] == "duplicate" else ("Updated memory" if r["status"] == "updated" else "Saved to memory")
+                msg = f"{st}: {q}."
+                self._emit("completed", msg)
+                self.speak(msg)
+            elif intent == "memory_search":
+                hits = eng.retrieve(query=q, limit=5, update_access=True)
+                if not hits:
+                    msg = f"I don't have anything saved about {q} yet."
+                else:
+                    msg = "Here's what I remember: " + "; ".join(h["content"] for h in hits[:3]) + "."
+                self._emit("completed", msg)
+                self.speak(msg)
+            elif intent == "memory_list":
+                rows = eng.list_active(limit=6)
+                if not rows:
+                    msg = "Your local memory is empty right now."
+                else:
+                    msg = f"You have {sum(eng.categories().values())} memories. Top: " + "; ".join(r["content"] for r in rows[:3]) + "."
+                self._emit("completed", msg)
+                self.speak(msg)
+            elif intent == "memory_export":
+                out = self.settings.data_dir / "backups" / "anu_memories_export.json"
+                r = eng.export_json(out)
+                msg = f"Exported {r['exported_count']} memories to {out.name}."
+                self._emit("completed", msg)
+                self.speak(msg)
+            elif intent == "memory_toggle":
+                en = bool(data.get("enabled", True))
+                self.set_pref("auto_memory", en)
+                msg = f"Automatic memory {'enabled' if en else 'disabled'}."
+                self._emit("completed", msg)
+                self.speak(msg)
+            elif intent == "memory_forget":
+                hits = eng.retrieve(query=q, limit=3, update_access=False)
+                if not hits or hits[0].get("similarity", 0.0) < 0.20:
+                    msg = f"I couldn't find a clear memory matching '{q}' to forget."
+                    self._emit("error", msg)
+                    self.speak(msg)
+                    return
+                victim = hits[0]
+                d = eng.delete(victim["id"])
+                if d.get("ok") and d.get("verified"):
+                    msg = f"Deleted and verified: {victim['content']}."
+                    self._emit("completed", msg)
+                else:
+                    msg = d.get("error", "Could not verify deletion.")
+                    self._emit("error", msg)
+                self.speak(msg)
+        except Exception as e:
+            from .memory import redact_secrets
+            msg = f"Memory error: {redact_secrets(str(e))[:100]}"
+            self._emit("error", msg)
+            self.speak(msg)
 
     def retry_last(self) -> None:
         if self.last_prompt and not self.busy:
@@ -990,7 +1060,8 @@ class AgentController:
                     self._run_agent_audio(seq, wav_bytes, done_ev)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
-                msg = f"{type(e).__name__}: {str(e)[:140]}"
+                from .memory import redact_secrets
+                msg = f"{type(e).__name__}: {redact_secrets(str(e))[:140]}"
                 self._emit("error", msg)
         finally:
             if barge:
@@ -1037,6 +1108,10 @@ class AgentController:
                 self.mem.set_meta("approvals", "off" if self.auto_approve else "ask")
             if self.auto_approve and self._pending_gate:
                 self.answer_gate("y")
+        elif key == "auto_memory":
+            self.auto_memory = bool(value)
+            if self.mem and hasattr(self.mem, "engine"):
+                self.mem.engine.set_auto_memory(self.auto_memory)
         elif key == "language":
             val = "english" if str(value).lower() == "english" else "hinglish"
             self.language = val
@@ -1185,3 +1260,5 @@ class AgentController:
             self.speaker.interrupt()
         if self.sched:
             self.sched.stop()
+        if self.mem and hasattr(self.mem, "engine"):
+            self.mem.engine.stop()

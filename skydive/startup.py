@@ -77,6 +77,10 @@ def set_autostart(enabled: bool) -> bool:
         return False
 
 
+def _ps_quote(val: Path | str) -> str:
+    return str(val).replace("'", "''")
+
+
 def create_desktop_shortcut() -> str:
     """Create Anu.lnk on the real Windows Desktop (handles OneDrive redirection)."""
     if not sys.platform.startswith("win"):
@@ -87,9 +91,9 @@ def create_desktop_shortcut() -> str:
         "$desk = [Environment]::GetFolderPath('Desktop'); "
         "$ws = New-Object -ComObject WScript.Shell; "
         "$sc = $ws.CreateShortcut((Join-Path $desk 'Anu.lnk')); "
-        f"$sc.TargetPath = '{pythonw}'; "
-        f"$sc.Arguments = '\"{script}\" --topbar'; "
-        f"$sc.WorkingDirectory = '{ROOT}'; "
+        f"$sc.TargetPath = '{_ps_quote(pythonw)}'; "
+        f"$sc.Arguments = '\"{_ps_quote(script)}\" --topbar'; "
+        f"$sc.WorkingDirectory = '{_ps_quote(ROOT)}'; "
         "$sc.Description = 'Anu AI Desktop Assistant'; "
         "$sc.Save(); "
         "Join-Path $desk 'Anu.lnk'"

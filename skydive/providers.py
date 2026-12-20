@@ -285,13 +285,18 @@ class OpenAICompatProvider(Provider):
 
         with requests.post(url, headers=self._headers(), json=payload, stream=True, timeout=45) as resp:
             if not resp.ok:
-                err_txt = resp.text[:240]
+                from .memory import redact_secrets
+                err_txt = redact_secrets(resp.text[:240])
                 err = RuntimeError(f"{self.name} HTTP {resp.status_code}: {err_txt}")
                 err.code = resp.status_code  # type: ignore[attr-defined]
                 raise err
+            total_bytes = 0
             for raw in resp.iter_lines(decode_unicode=True):
                 if not raw or not raw.startswith("data:"):
                     continue
+                total_bytes += len(raw)
+                if total_bytes > 2_000_000:
+                    break
                 data_s = raw[5:].strip()
                 if data_s == "[DONE]":
                     break
@@ -438,6 +443,15 @@ def make_provider(settings, provider_name: str | None = None, model_override: st
         base_url = settings.custom_base_url if name == "custom" else meta["base_url"]
         if not base_url:
             raise RuntimeError("CUSTOM_BASE_URL is missing in .env (e.g. https://api.together.xyz/v1).")
+        if name == "custom":
+            from urllib.parse import urlparse
+            parsed = urlparse(base_url.strip())
+            host = (parsed.hostname or "").lower()
+            is_local = host in ("localhost", "127.0.0.1", "::1")
+            if parsed.scheme != "https" and not (parsed.scheme == "http" and is_local):
+                raise RuntimeError("CUSTOM_BASE_URL must use https:// (http:// is allowed only for localhost/127.0.0.1).")
+            if not parsed.netloc:
+                raise RuntimeError("CUSTOM_BASE_URL is invalid.")
         model = model_override or settings.get_model(name) or meta["default_model"]
         return OpenAICompatProvider(name, api_key, model, base_url, settings.max_tokens)
 

@@ -198,14 +198,23 @@ def list_launchable_apps(ctx) -> str:
     return ", ".join(names) or "(none configured - edit config/apps.yaml)"
 
 
+def _bin_ok(name: str) -> bool:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com", ".ps1"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return base not in DESTRUCTIVE_BINARIES
+
+
 @tool("open_app", "Launch any installed application by name (e.g. Chrome, Brave, Spotify, WhatsApp, Discord, VS Code, Settings, Word, Excel, Calculator).",
       {"name": {"type": "string"}}, ["name"])
 def open_app(ctx, name: str) -> str:
     raw = name.strip()
-    if not raw or SHELL_OPERATORS.search(raw):
+    if not raw or SHELL_OPERATORS.search(raw) or len(raw) > 120:
         return f"ERROR: '{name}' is not in the allow-list"
     low = raw.lower()
-    if low.removesuffix(".exe") in DESTRUCTIVE_BINARIES:
+    if not _bin_ok(raw):
         return f"ERROR: '{name}' is not in the allow-list (blocked for safety)"
 
     apps = load_apps(ctx)
@@ -215,16 +224,20 @@ def open_app(ctx, name: str) -> str:
     # 1. Configured alias in config/apps.yaml
     entry = apps.get(key)
     if entry:
-        target = entry.get(k)
-        if target:
+        target = str(entry.get(k) or "").strip()
+        if target and not SHELL_OPERATORS.search(target) and _bin_ok(target):
             if not ctx.gate.confirm(f"open_app:{key}", f"launch the app '{raw}'"):
                 return "DENIED by user"
             if k == "windows":
-                subprocess.Popen(["cmd", "/c", "start", "", str(target)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                exe_t = shutil.which(target) or shutil.which(f"{target}.exe")
+                if exe_t:
+                    subprocess.Popen([exe_t])
+                else:
+                    subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             elif k == "mac":
-                subprocess.Popen(["open", "-a", str(target)])
+                subprocess.Popen(["open", "-a", target])
             else:
-                subprocess.Popen([str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return f"Launched {raw}"
 
     if k != "windows":

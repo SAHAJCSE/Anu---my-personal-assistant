@@ -2,12 +2,37 @@
 from __future__ import annotations
 
 import base64
+import re
 
 import requests
 
 from . import tool
 
 API = "https://api.github.com"
+_GH_USER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_GH_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+
+
+def _validate_user(user: str) -> str:
+    u = (user or "").strip()
+    if not _GH_USER_RE.fullmatch(u):
+        raise ValueError(f"invalid GitHub username: {user!r}")
+    return u
+
+
+def _validate_repo(ctx, repo: str) -> str:
+    r = (repo or "").strip()
+    if "/" in r:
+        parts = r.split("/")
+        if len(parts) != 2 or not _GH_USER_RE.fullmatch(parts[0]) or not _GH_REPO_RE.fullmatch(parts[1]):
+            raise ValueError(f"invalid GitHub repo: {repo!r}")
+        if parts[1] in (".", ".."):
+            raise ValueError(f"invalid GitHub repo: {repo!r}")
+        return f"{parts[0]}/{parts[1]}"
+    owner = _validate_user(ctx.settings.github_user)
+    if not _GH_REPO_RE.fullmatch(r) or r in (".", ".."):
+        raise ValueError(f"invalid GitHub repo: {repo!r}")
+    return f"{owner}/{r}"
 
 
 def _get(ctx, path: str, **params):
@@ -26,7 +51,8 @@ def _get(ctx, path: str, **params):
 @tool("github_list_repos", "List the user's GitHub repositories (most recently updated first).",
       {"user": {"type": "string", "description": "defaults to the configured GitHub user"}})
 def github_list_repos(ctx, user: str | None = None) -> str:
-    repos = _get(ctx, f"/users/{user or ctx.settings.github_user}/repos", sort="updated", per_page=30)
+    u = _validate_user(user or ctx.settings.github_user)
+    repos = _get(ctx, f"/users/{u}/repos", sort="updated", per_page=30)
     return "\n".join(f"- {r['name']} ({r['language'] or '?'}) ★{r['stargazers_count']} "
                      f"updated {r['pushed_at'][:10]} - {r['description'] or ''}" for r in repos) or "No repos."
 
@@ -34,7 +60,7 @@ def github_list_repos(ctx, user: str | None = None) -> str:
 @tool("github_repo_summary", "Summarize a repo: description, languages, open issues, README start.",
       {"repo": {"type": "string", "description": "owner/name or just name for the configured user"}}, ["repo"])
 def github_repo_summary(ctx, repo: str) -> str:
-    full = repo if "/" in repo else f"{ctx.settings.github_user}/{repo}"
+    full = _validate_repo(ctx, repo)
     info = _get(ctx, f"/repos/{full}")
     langs = _get(ctx, f"/repos/{full}/languages")
     try:
@@ -48,7 +74,7 @@ def github_repo_summary(ctx, repo: str) -> str:
 @tool("github_recent_commits", "Latest commits of a repo.",
       {"repo": {"type": "string"}, "count": {"type": "integer"}}, ["repo"])
 def github_recent_commits(ctx, repo: str, count: int = 8) -> str:
-    full = repo if "/" in repo else f"{ctx.settings.github_user}/{repo}"
-    commits = _get(ctx, f"/repos/{full}/commits", per_page=min(count, 20))
+    full = _validate_repo(ctx, repo)
+    commits = _get(ctx, f"/repos/{full}/commits", per_page=max(1, min(int(count), 20)))
     return "\n".join(f"{c['sha'][:7]} {c['commit']['author']['date'][:10]} {c['commit']['message'].splitlines()[0]}"
                      for c in commits)

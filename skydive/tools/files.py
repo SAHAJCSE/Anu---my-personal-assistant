@@ -62,8 +62,16 @@ def write_text_file(ctx, path: str, content: str, overwrite: bool = False) -> st
         return "DENIED by user"
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".skydive-tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(p)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
     return f"Wrote {p}"
 
 
@@ -110,7 +118,10 @@ def organize_folder(ctx, path: str, dry_run: bool = True) -> str:
         return f"ERROR: {p} is not a directory"
     plan: dict[str, list[Path]] = defaultdict(list)
     for f in p.iterdir():
-        if not f.is_file() or f.name.startswith("."):
+        if not f.is_file() or f.name.startswith(".") or f.is_symlink():
+            continue
+        ok_f, _ = _ok(ctx, f)
+        if not ok_f:
             continue
         for cat, exts in CATEGORIES.items():
             if f.suffix.lower() in exts:

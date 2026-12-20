@@ -240,8 +240,10 @@ def fetch_leetcode_potd() -> tuple[str, str]:
             timeout=4,
         )
         q = r.json()["data"]["activeDailyCodingChallengeQuestion"]
-        link = q["link"]
-        title = q["question"]["title"]
+        link = str(q.get("link") or "")
+        title = str(q.get("question", {}).get("title") or "LeetCode POTD")[:120]
+        if not link.startswith("/") or link.startswith("//") or any(c in link for c in ("\r", "\n", "\\")):
+            return "LeetCode Problemset", "https://leetcode.com/problemset/"
         return title, f"https://leetcode.com{link}"
     except Exception:
         return "LeetCode Problemset", "https://leetcode.com/problemset/"
@@ -345,7 +347,13 @@ def type_text(ctx, text: str, press_enter: bool = False) -> str:
             time.sleep(0.1)
             pyperclip.copy(old)
         except Exception:
-            subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", text], check=False)
+            # Safe clipboard injection-free fallback: pass text via stdin, NEVER as -Command args!
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "$t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t"],
+                input=text, text=True, encoding="utf-8", check=False, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             pyautogui.hotkey("ctrl", "v")
     if press_enter:
         pyautogui.press("enter")
@@ -490,6 +498,16 @@ def restore_window(ctx, title: str) -> str:
 def close_window(ctx, title: str) -> str:
     if not sys.platform.startswith("win"):
         return "ERROR: close_window is only supported on Windows"
+    needle = (title or "").strip().lower()
+    if needle not in ("current", "active", "this") and len(needle) < 2:
+        return f"ERROR: window title '{title}' is too short/ambiguous to close safely"
+    if needle not in ("current", "active", "this"):
+        wins = _list_windows()
+        exact = [w for w in wins if w[1].lower() == needle]
+        partial = [w for w in wins if needle in w[1].lower()]
+        if not exact and len(partial) > 1:
+            names = ", ".join(w[1][:30] for w in partial[:4])
+            return f"ERROR: ambiguous window title '{title}' (matches: {names}) - be more specific"
     match = _find_window(title)
     if not match:
         return f"ERROR: no visible window matching '{title}'"
@@ -574,7 +592,20 @@ def open_site(ctx, name: str, browser: str = "") -> str:
     elif raw in _SITE_SHORTCUTS:
         url, label = _SITE_SHORTCUTS[raw], raw
     elif "." in raw and " " not in raw:
-        url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+        import re as _re
+        if ":" in raw.split("/", 1)[0] and not raw.startswith(("http://", "https://")):
+            return f"ERROR: unsafe URL scheme in '{name}'"
+        candidate = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+        parsed = urllib.parse.urlparse(candidate)
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme not in ("http", "https")
+            or not host
+            or not _re.fullmatch(r"[a-z0-9.-]+", host)
+            or any(c in candidate for c in ("\r", "\n", "\\"))
+        ):
+            return f"ERROR: unsafe or invalid URL '{name}'"
+        url = candidate
         label = url
     else:
         url = f"https://www.google.com/search?q={urllib.parse.quote_plus(name.strip())}"

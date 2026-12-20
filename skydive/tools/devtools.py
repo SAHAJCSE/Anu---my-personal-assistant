@@ -27,23 +27,25 @@ def project_scan(ctx, path: str) -> str:
     stack = [label for name, label in MARKERS.items() if (p / name).exists()]
     scripts = ""
     pkg = p / "package.json"
-    if pkg.exists():
-        try:
-            data = json.loads(pkg.read_text(encoding="utf-8"))
-            deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-            scripts = f"\nnpm scripts: {', '.join(data.get('scripts', {}))}\nkey deps: {', '.join(list(deps)[:15])}"
-        except Exception:
-            scripts = "\n(package.json unreadable)"
+    if pkg.exists() and not pkg.is_symlink():
+        ok_pkg, _ = check_path(pkg, ctx.settings.allowed_dirs)
+        if ok_pkg:
+            try:
+                data = json.loads(pkg.read_bytes()[:200_000].decode("utf-8", errors="replace"))
+                deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
+                scripts = f"\nnpm scripts: {', '.join(data.get('scripts', {}))}\nkey deps: {', '.join(list(deps)[:15])}"
+            except Exception:
+                scripts = "\n(package.json unreadable)"
     counts: Counter = Counter()
-    stack_n = 0
+    seen = 0
     for f in p.rglob("*"):
+        seen += 1
+        if seen > 10_000:
+            break
         if any(part in SKIP for part in f.relative_to(p).parts):
             continue
-        if f.is_file():
+        if f.is_file() and not f.is_symlink():
             counts[f.suffix.lower() or "(none)"] += 1
-            stack_n += 1
-            if stack_n > 5000:
-                break
     top = sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir() if x.name not in SKIP)[:40]
     return (f"{p}\nstack: {', '.join(stack) or 'unknown'}{scripts}\n"
             f"file types: {', '.join(f'{k}:{v}' for k, v in counts.most_common(8))}\ntop level: {', '.join(top)}")

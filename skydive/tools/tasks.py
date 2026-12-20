@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from ..memory import SecretRejected
 from ..timeparse import parse_when
 from . import tool
 
@@ -10,7 +11,10 @@ from . import tool
 @tool("add_task", "Add a to-do item. due is optional free text like '2026-12-25' or 'Friday'.",
       {"title": {"type": "string"}, "due": {"type": "string"}}, ["title"])
 def add_task(ctx, title: str, due: str | None = None) -> str:
-    return f"Task #{ctx.memory.add_task(title, due)} added"
+    try:
+        return f"Task #{ctx.memory.add_task(title, due)} added"
+    except SecretRejected as e:
+        return f"REFUSED: {e}"
 
 
 @tool("list_tasks", "List open tasks (include_done=true to also show completed).",
@@ -30,7 +34,10 @@ def complete_task(ctx, task_id: int) -> str:
       {"text": {"type": "string"}, "when": {"type": "string"}}, ["text", "when"])
 def set_reminder(ctx, text: str, when: str) -> str:
     due = parse_when(when)
-    rid = ctx.memory.add_reminder(text, due.timestamp())
+    try:
+        rid = ctx.memory.add_reminder(text, due.timestamp())
+    except SecretRejected as e:
+        return f"REFUSED: {e}"
     return f"Reminder #{rid} set for {due.strftime('%a %d %b %H:%M')}"
 
 

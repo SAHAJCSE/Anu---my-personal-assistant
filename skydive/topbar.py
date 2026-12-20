@@ -25,6 +25,7 @@ from .ui_widgets import (
     SpinnerCanvas,
     ToggleSwitch,
     WaveformCanvas,
+    apply_frosted_backdrop,
     apply_smooth_window,
     draw_anu_logo,
     draw_round_rect,
@@ -83,6 +84,7 @@ class AnuFloatingUI:
         self._settings_tab = "general"
         self._mic_choices: list[tuple[int | None, str]] = [(None, "Default Microphone")]
         self._gate_active = False
+        self._user_minimized = False
         self._last_cap_draw = 0.0
         self._hl_timer: str | None = None
         self._hl_words: list[tuple[int, int]] = []
@@ -105,7 +107,7 @@ class AnuFloatingUI:
         except Exception:
             pass
         try:
-            self.root.attributes("-alpha", self.ctrl.opacity)
+            self.root.attributes("-alpha", 1.0)
         except Exception:
             pass
 
@@ -120,6 +122,8 @@ class AnuFloatingUI:
 
         # Paint immediately before background controller warmup
         self.root.update()
+        apply_smooth_window(self.root, self.glow)
+        apply_frosted_backdrop(self.root, PILL_BG, alpha=0xBA)
         self._render_state("idle")
         self.ctrl.start()
 
@@ -165,9 +169,9 @@ class AnuFloatingUI:
 
     def _draw_pill_bg(self) -> None:
         self.pill_canvas.delete("pill_bg")
-        # Crisp true-arc rounded pill border (no dark chroma halo)
+        # Crisp true-arc rounded pill border; CHROMA fill lets native Acrylic blur show through ONLY the background.
         draw_round_rect(self.pill_canvas, 1, 1, self.pill_w - 1, self.pill_h - 1, r=29,
-                        fill=PILL_BG, outline=self.glow, width=2, tags="pill_bg")
+                        fill=CHROMA, outline=self.glow, width=2, tags="pill_bg")
         draw_round_rect(self.pill_canvas, 4, 3, self.pill_w - 4, self.pill_h - 3, r=26,
                         fill="", outline="#dce8f8", width=1, tags="pill_bg")
         self.pill_canvas.tag_lower("pill_bg")
@@ -341,21 +345,26 @@ class AnuFloatingUI:
         self.cap_win = tk.Toplevel(self.root)
         self.cap_win.overrideredirect(True)
         self.cap_win.attributes("-topmost", True)
-        self.cap_win.configure(bg=CAPTION_BG)
+        self.cap_win.configure(bg=CHROMA)
         try:
-            self.cap_win.attributes("-alpha", self.ctrl.opacity)
+            self.cap_win.wm_attributes("-transparentcolor", CHROMA)
+        except Exception:
+            pass
+        try:
+            self.cap_win.attributes("-alpha", 1.0)
         except Exception:
             pass
         apply_smooth_window(self.cap_win, self.glow)
+        apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=0xBA)
 
-        self.cap_card = tk.Frame(self.cap_win, bg=CAPTION_BG, padx=12, pady=8)
+        self.cap_card = tk.Frame(self.cap_win, bg=CHROMA, padx=12, pady=8)
         self.cap_card.pack(fill="both", expand=True)
-        self.cap_dot_cv = tk.Canvas(self.cap_card, width=10, height=10, bg=CAPTION_BG, highlightthickness=0)
+        self.cap_dot_cv = tk.Canvas(self.cap_card, width=10, height=10, bg=CHROMA, highlightthickness=0)
         self.cap_dot_id = self.cap_dot_cv.create_oval(1, 1, 9, 9, fill=self.accent, outline="")
         self.cap_dot_cv.pack(side="left", padx=(0, 8), anchor="n", pady=5)
 
         self.cap_text = tk.Text(
-            self.cap_card, bg=CAPTION_BG, fg=TEXT, relief="flat", wrap="word",
+            self.cap_card, bg=CHROMA, fg=TEXT, relief="flat", wrap="word",
             font=("Segoe UI", 10), highlightthickness=0, bd=0, padx=2, pady=0,
             cursor="hand2", state="disabled", width=36, height=1, spacing2=3,
         )
@@ -469,6 +478,7 @@ class AnuFloatingUI:
         self._position_caption(w, h)
         self.cap_win.deiconify()
         apply_smooth_window(self.cap_win, self.glow)
+        apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=0xBA)
 
     def _show_music_wave(self) -> None:
         if self._gate_active:
@@ -617,17 +627,12 @@ class AnuFloatingUI:
         self.glow = t["glow"]
         self.root.attributes("-topmost", self.ctrl.always_on_top)
         self.cap_win.attributes("-topmost", self.ctrl.always_on_top)
+        # Also refresh native frosted backdrop alpha when user adjusts opacity slider
+        frosted_alpha = max(0x88, min(0xE8, int(round(self.ctrl.opacity * 205))))
+        apply_frosted_backdrop(self.root, PILL_BG, alpha=frosted_alpha)
+        apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=frosted_alpha)
         if self._settings_win and self._settings_win.winfo_exists():
-            self._settings_win.attributes("-topmost", self.ctrl.always_on_top)
-            try:
-                self._settings_win.attributes("-alpha", self.ctrl.opacity)
-            except Exception:
-                pass
-        try:
-            self.root.attributes("-alpha", self.ctrl.opacity)
-            self.cap_win.attributes("-alpha", self.ctrl.opacity)
-        except Exception:
-            pass
+            apply_frosted_backdrop(self._settings_win, SET_BG, alpha=frosted_alpha)
         self._draw_pill_bg()
         self.spinner._arc = self.accent
         self.think_orb._c1 = self.accent
@@ -680,9 +685,13 @@ class AnuFloatingUI:
         win.title("Anu Settings")
         win.overrideredirect(True)
         win.attributes("-topmost", self.ctrl.always_on_top)
-        win.configure(bg=SET_BG)
+        win.configure(bg=CHROMA)
         try:
-            win.attributes("-alpha", self.ctrl.opacity)
+            win.wm_attributes("-transparentcolor", CHROMA)
+        except Exception:
+            pass
+        try:
+            win.attributes("-alpha", 1.0)
         except Exception:
             pass
 
@@ -694,8 +703,9 @@ class AnuFloatingUI:
             sy = max(12, py - sh - 14)
         win.geometry(f"{sw}x{sh}+{sx}+{sy}")
         apply_smooth_window(win, self.glow)
+        apply_frosted_backdrop(win, SET_BG, alpha=0xBE)
 
-        container = tk.Frame(win, bg=SET_BG)
+        container = tk.Frame(win, bg=CHROMA)
         container.pack(fill="both", expand=True, padx=6, pady=6)
 
         # Header
@@ -1071,6 +1081,10 @@ class AnuFloatingUI:
             elif kind == "init_error":
                 self._render_state("error", caption=ev[1][:64], sub=ev[1])
             elif kind == "state":
+                if ev[1] in ("listening", "understanding", "working"):
+                    self._user_minimized = False
+                    if self.root.state() in ("withdrawn", "iconic"):
+                        self.root.deiconify()
                 self._render_state(ev[1], caption=ev[2] if len(ev) > 2 else "")
             elif kind == "working":
                 self._render_state("working", caption=ev[2], sub=ev[1])
@@ -1088,6 +1102,10 @@ class AnuFloatingUI:
                 self._render_state("music")
             elif kind == "caption":
                 self._show_caption(ev[1], dot_color=self.accent)
+            elif kind == "minimize_ui":
+                self._user_minimized = True
+                self.cap_win.withdraw()
+                self.root.withdraw()
             elif kind == "speak_chunk":
                 self._start_word_highlight(ev[1], ev[2])
             elif kind == "mic_test":
@@ -1116,7 +1134,7 @@ class AnuFloatingUI:
     def _keep_on_top(self) -> None:
         if self.ctrl._closing:
             return
-        if self.ctrl.always_on_top:
+        if self.ctrl.always_on_top and not self._user_minimized:
             try:
                 if self.root.state() in ("withdrawn", "iconic"):
                     self.root.deiconify()

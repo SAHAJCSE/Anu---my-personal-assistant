@@ -46,6 +46,81 @@ def force_hwnd_topmost(win: tk.Misc) -> None:
         pass
 
 
+class _ACCENT_POLICY(ctypes.Structure):
+    _fields_ = [
+        ("AccentState", ctypes.c_uint),
+        ("AccentFlags", ctypes.c_uint),
+        ("GradientColor", ctypes.c_uint),
+        ("AnimationId", ctypes.c_uint),
+    ]
+
+
+class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+    _fields_ = [
+        ("Attribute", ctypes.c_int),
+        ("Data", ctypes.POINTER(_ACCENT_POLICY)),
+        ("SizeOfData", ctypes.c_size_t),
+    ]
+
+
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+def _hex_to_abgr(tint_hex: str, alpha: int = 0xBA) -> int:
+    h = tint_hex.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    a = max(0, min(255, int(alpha)))
+    return (a << 24) | (b << 16) | (g << 8) | r
+
+
+def apply_frosted_backdrop(win: tk.Misc, tint_hex: str = "#f8fbff", alpha: int = 0xB8) -> bool:
+    """Apply native Windows 11 Acrylic / macOS-style frosted blur behind window background only.
+
+    Uses DWMWA_SYSTEMBACKDROP_TYPE (Acrylic=3) + SetWindowCompositionAttribute (ACCENT_ENABLE_ACRYLICBLURBEHIND=4)
+    with fallback to ACCENT_ENABLE_BLURBEHIND=3 on older Windows builds.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        if not hwnd:
+            return False
+
+        # Extend DWM glass frame into the entire client area (background only).
+        margins = _MARGINS(-1, -1, -1, -1)
+        try:
+            ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+        except Exception:
+            pass
+
+        # Windows 11 native Acrylic backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_TRANSIENTWINDOW = 3)
+        try:
+            val = ctypes.c_int(3)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+        # Tinted frosted Acrylic blur via SetWindowCompositionAttribute (WCA_ACCENT_POLICY = 19)
+        abgr = _hex_to_abgr(tint_hex, alpha=alpha)
+        policy = _ACCENT_POLICY(4, 2, abgr, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+        data = _WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.pointer(policy), ctypes.sizeof(policy))
+        ok = bool(ctypes.windll.user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)))
+        if not ok:
+            policy = _ACCENT_POLICY(3, 0, abgr, 0)  # Fallback: ACCENT_ENABLE_BLURBEHIND
+            data = _WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.pointer(policy), ctypes.sizeof(policy))
+            ok = bool(ctypes.windll.user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)))
+        return ok
+    except Exception:
+        return False
+
+
 def draw_round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, r: float = 18, **kw) -> int:
     """Draw a mathematically crisp rounded rectangle using true circular corner arcs."""
     r = max(1.0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))

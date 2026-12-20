@@ -6,6 +6,10 @@ requests>=2.31.0
 pyautogui>=0.9.54
 pillow>=10.0
 mss>=9.0
+pycaw>=20240210
+comtypes>=1.4.0
+screen-brightness-control>=0.23.0
+yt-dlp>=2024.10.0
 
 # Voice (optional) - install with: pip install -r requirements-voice.txt
 # Dev

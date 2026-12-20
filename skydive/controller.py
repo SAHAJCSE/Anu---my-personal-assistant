@@ -7,8 +7,11 @@ import sys
 import threading
 from typing import Any
 
+from .command_router import CommandEngine
+from .music_service import music_service
 from .providers import FREE_PROVIDERS, make_provider
 from .startup import is_autostart_enabled, set_autostart
+from .telemetry import new_request_id, tracker
 import gc
 
 VOICE_PRESETS = [
@@ -87,6 +90,21 @@ def describe_tool_action(name: str, args: dict[str, Any] | None) -> tuple[str, s
         if "potd" in site.lower():
             return "Opening POTD...", "Opening today's Problem of the Day in Brave..."
         return f"Opening {site}...", f"Opening {site} in Brave..."
+    if name == "play_youtube_music":
+        q = str(a.get("query", "music")).strip()
+        return f"Playing {q}...", f"Playing {q} from YouTube..."
+    if name in ("set_volume", "increase_volume", "decrease_volume", "get_volume", "mute_volume", "unmute_volume"):
+        val = a.get("value", a.get("amount", ""))
+        return "Adjusting volume...", f"Volume {val}%..." if name == "set_volume" else f"Updating volume..."
+    if name in ("set_brightness", "increase_brightness", "decrease_brightness", "get_brightness"):
+        val = a.get("value", a.get("amount", ""))
+        return "Adjusting brightness...", f"Brightness {val}%..." if name == "set_brightness" else "Updating brightness..."
+    if name in ("set_wifi", "get_wifi_state"):
+        return "Wi-Fi...", "Updating Wi-Fi state..."
+    if name in ("set_bluetooth", "get_bluetooth_state"):
+        return "Bluetooth...", "Updating Bluetooth state..."
+    if name in ("set_dnd", "get_dnd_state"):
+        return "Do Not Disturb...", "Updating Do Not Disturb..."
     if name == "media_control":
         act = str(a.get("action", "media")).replace("_", " ")
         return f"Media · {act}", f"Sending media command: {act}"
@@ -193,6 +211,10 @@ class AgentController:
         self.autostart = is_autostart_enabled()
         self.last_prompt = ""
         self._gemini_client = None
+        self.engine = CommandEngine(default_browser="brave")
+        music_service.set_state_callback(
+            lambda title, artist, playing: self._emit("music", title, artist, playing)
+        )
 
         self._closing = False
         self._cancel_ev = threading.Event()
@@ -234,7 +256,7 @@ class AgentController:
             self.settings.language = self.language
             self.whisper_model = mem.get_meta("whisper_model") or self.settings.whisper_model
             if self.whisper_model not in WHISPER_CHOICES:
-self.whisper_model = "tiny"
+                self.whisper_model = "base"
             self.tts_voice = mem.get_meta("tts_voice") or self.settings.tts_voice
             self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
             self.voice_out = (mem.get_meta("voice_out") != "0")
@@ -691,6 +713,23 @@ self.whisper_model = "tiny"
                 done_ev.set()
             return
         self.last_prompt = text
+        rid = new_request_id()
+
+        # Module 5/8: Fast deterministic command router runs FIRST (zero LLM round-trip!).
+        cmd = self.engine.route(text)
+        if cmd is not None:
+            if self.speaker:
+                self.speaker.interrupt()
+            self._cancel_ev.clear()
+            self._turn_seq += 1
+            seq = self._turn_seq
+            self.busy = True
+            self._emit("state", "working", f"{cmd.intent.replace('_', ' ').title()}...")
+            threading.Thread(
+                target=self._run_deterministic, args=(seq, text, rid, done_ev), daemon=True, name="anu-cmd"
+            ).start()
+            return
+
         if self.agent is None:
             self._pending_prompts.append((text, done_ev))
             self._emit("state", "understanding", "Starting Anu...")
@@ -704,6 +743,39 @@ self.whisper_model = "tiny"
         self.busy = True
         self._emit("state", "understanding", "Understanding your request...")
         threading.Thread(target=self._run_agent, args=(seq, text, done_ev), daemon=True, name="anu-chat").start()
+
+    def _run_deterministic(self, seq: int, text: str, rid: str, done_ev: threading.Event | None) -> None:
+        try:
+            with tracker.measure("total.command_to_action", req_id=rid):
+                res = self.engine.try_execute(text, req_id=rid)
+            if seq != self._turn_seq or self._cancel_ev.is_set() or res is None:
+                return
+            if res.kind == "minimize_ui":
+                self._emit("minimize_ui")
+                self.speak(res.message)
+                return
+            if res.kind == "music":
+                title = res.data.get("title", "YouTube Music")
+                artist = res.data.get("channel", "Playing")
+                playing = not res.data.get("paused", False) and res.intent != "media_control" or (res.intent == "media_control" and not res.data.get("paused", True))
+                self.music_playing = bool(playing)
+                self._emit("music", title, artist, self.music_playing)
+                self.speak(res.message)
+                return
+            if res.ok:
+                self._emit("completed", res.message)
+                self.speak(res.message)
+            else:
+                self._emit("error", res.message)
+                self.speak(res.message)
+        except Exception as e:
+            if seq == self._turn_seq and not self._cancel_ev.is_set():
+                self._emit("error", f"{type(e).__name__}: {str(e)[:120]}")
+        finally:
+            if seq == self._turn_seq:
+                self.busy = False
+            if done_ev:
+                done_ev.set()
 
     def retry_last(self) -> None:
         if self.last_prompt and not self.busy:
@@ -788,6 +860,20 @@ self.whisper_model = "tiny"
 
     # ------------------------------------------------------------------ Media Controls
     def media_action(self, action: str) -> None:
+        if music_service.is_playing():
+            if action == "play_pause":
+                r = music_service.pause_resume()
+                self.music_playing = not r.get("paused", False)
+                return
+            if action == "next":
+                threading.Thread(target=music_service.next_result, daemon=True, name="anu-yt-next").start()
+                return
+            if action == "mute":
+                send_media_key("mute")
+                return
+            if action == "previous":
+                send_media_key("previous")
+                return
         send_media_key(action)
         if action == "play_pause":
             self.music_playing = not self.music_playing
@@ -937,6 +1023,7 @@ self.whisper_model = "tiny"
         self._hf_stop.set()
         self._wake_stop.set()
         self.hands_free = False
+        music_service.stop()
         if self._pending_gate:
             self.answer_gate("n")
         if self.speaker:

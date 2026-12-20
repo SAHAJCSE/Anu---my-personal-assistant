@@ -45,8 +45,8 @@ class Agent:
         self.ctx.memory.log_message("user", "[voice message]")
         return self._run_loop(on_text=on_text, on_tool=on_tool)
 
-def _run_loop(self, on_text: Callable[[str], None] | None = None,
-              on_tool: Callable[[str, dict], None] | None = None) -> str:
+    def _run_loop(self, on_text: Callable[[str], None] | None = None,
+                  on_tool: Callable[[str, dict], None] | None = None) -> str:
         p = self.provider
         system = build_system_prompt(self.ctx, self.recap)
         final = ""

@@ -28,7 +28,7 @@ def tool(name: str, description: str, properties: dict | None = None, required: 
 
 
 def load_all() -> None:
-    for mod in ("desktop", "files", "shell", "tasks", "github", "memory_tools", "devtools", "gui", "math_tools"):
+    for mod in ("desktop", "files", "shell", "tasks", "github", "memory_tools", "devtools", "gui", "math_tools", "system_tools"):
         importlib.import_module(f"skydive.tools.{mod}")
 
 

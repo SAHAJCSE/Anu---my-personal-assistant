@@ -14,6 +14,7 @@ from tkinter import ttk
 from .controller import (
     LANGUAGE_CHOICES,
     MODEL_CHOICES,
+    SPEED_PRESETS,
     VOICE_PRESETS,
     WHISPER_CHOICES,
     AgentController,
@@ -371,6 +372,7 @@ class AnuFloatingUI:
         self.cap_text.pack(side="left", fill="both", expand=True)
         self.cap_text.tag_config("unread", foreground="#5f7aa6", font=("Segoe UI", 10))
         self.cap_text.tag_config("read", foreground=TEXT, font=("Segoe UI", 10))
+        self.cap_text.tag_config("partial", foreground="#4a6b9e", font=("Segoe UI", 10, "italic"))
         self.cap_text.tag_config("active", background="#cfe3ff", foreground=TEXT, font=("Segoe UI Semibold", 10))
 
         for w in (self.cap_win, self.cap_card, self.cap_text, self.cap_dot_cv):
@@ -443,13 +445,13 @@ class AnuFloatingUI:
         self._hl_idx += 1
         self._hl_timer = self.root.after(self._hl_step_ms, self._step_word_highlight)
 
-    def _show_caption(self, text: str, dot_color: str = "", highlight_mode: bool = False) -> None:
+    def _show_caption(self, text: str, dot_color: str = "", highlight_mode: bool = False, tag: str = "") -> None:
         if self._gate_active:
             return
         text = (text or "").strip()
         if not text:
             return
-        if not highlight_mode and text == self._caption_text and dot_color == self._caption_dot and self.cap_win.winfo_viewable():
+        if not highlight_mode and not tag and text == self._caption_text and dot_color == self._caption_dot and self.cap_win.winfo_viewable():
             return
         self._caption_text = text
         self._caption_dot = dot_color
@@ -470,7 +472,8 @@ class AnuFloatingUI:
 
         self.cap_text.configure(state="normal", width=chars_w, height=est_lines)
         self.cap_text.delete("1.0", "end")
-        self.cap_text.insert("1.0", text, "unread" if highlight_mode else "read")
+        use_tag = tag or ("unread" if highlight_mode else "read")
+        self.cap_text.insert("1.0", text, use_tag)
         self.cap_text.configure(state="disabled")
 
         w = max(220, min(520, chars_w * 8 + (46 if dot_color else 30)))
@@ -549,10 +552,12 @@ class AnuFloatingUI:
         elif state == "listening":
             self._show_caption(caption or self.ctrl.listen_caption())
         elif state == "understanding":
-            self._show_caption(caption or "Understanding your request...")
+            if caption != "__keep__":
+                self._show_caption(caption or "Understanding your request...")
         elif state == "working":
-            self.work_sub.configure(text=sub or "Working...")
-            self._show_caption(caption or sub or "Working...", dot_color=self.accent)
+            self.work_sub.configure(text=(sub or "Working...") if caption != "__keep__" else "Working...")
+            if caption != "__keep__":
+                self._show_caption(caption or sub or "Working...", dot_color=self.accent)
         elif state == "completed":
             full = sub or "Your request is completed."
             self._full_reply_text = full
@@ -934,6 +939,17 @@ class AnuFloatingUI:
         tk.Button(vrow, text="Test", command=lambda: self.ctrl.speak("Hi! I am Anu, ready to help you!"),
                   bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(6, 0))
 
+        srow = tk.Frame(p, bg=SET_BG)
+        srow.pack(fill="x", pady=(2, 6))
+        tk.Label(srow, text="Speaking Speed:", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(side="left")
+        spd_labels = [lbl for lbl, _, _ in SPEED_PRESETS]
+        cur_spd = next((lbl for lbl, val, _ in SPEED_PRESETS if abs(val - self.ctrl.tts_speed) < 0.05), spd_labels[-1])
+        self._speed_var = tk.StringVar(value=cur_spd)
+        scb = ttk.Combobox(srow, textvariable=self._speed_var, values=spd_labels, state="readonly", width=22)
+        scb.pack(side="left", padx=6)
+        scb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref(
+            "tts_speed", next(val for lbl, val, _ in SPEED_PRESETS if lbl == self._speed_var.get())))
+
         wrow = tk.Frame(p, bg=SET_BG)
         wrow.pack(fill="x", pady=(2, 4))
         tk.Label(wrow, text="Whisper Model:", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(side="left")
@@ -1074,6 +1090,12 @@ class AnuFloatingUI:
                         self._sw_hf.set(self.ctrl.hands_free)
                     if hasattr(self, "_sw_wake"):
                         self._sw_wake.set(self.ctrl.wake_word_enabled)
+                    if hasattr(self, "_speed_var"):
+                        cur_spd = next(
+                            (lbl for lbl, val, _ in SPEED_PRESETS if abs(val - self.ctrl.tts_speed) < 0.05),
+                            SPEED_PRESETS[-1][0],
+                        )
+                        self._speed_var.set(cur_spd)
             elif kind == "ready":
                 self._apply_appearance()
                 self._render_state("idle")
@@ -1102,6 +1124,10 @@ class AnuFloatingUI:
                 self._render_state("music")
             elif kind == "caption":
                 self._show_caption(ev[1], dot_color=self.accent)
+            elif kind == "stt_partial":
+                self._show_caption(ev[1], dot_color=GREEN, tag="partial")
+            elif kind == "stt_final":
+                self._show_caption(ev[1], dot_color=self.accent, tag="read")
             elif kind == "minimize_ui":
                 self._user_minimized = True
                 self.cap_win.withdraw()

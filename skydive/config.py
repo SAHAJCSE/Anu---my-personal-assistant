@@ -84,7 +84,7 @@ class Settings:
     whisper_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_WHISPER_MODEL", "base"))
     tts_voice: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_VOICE", "en-US-AnaNeural"))
     tts_pitch: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_PITCH", "+4Hz"))
-    tts_rate: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_RATE", "+8%"))
+    tts_rate: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_RATE", "+100%"))
     barge_in: bool = field(default_factory=lambda: os.getenv("SKYDIVE_BARGE_IN", "true").lower() == "true")
     wake_word: str = field(default_factory=lambda: os.getenv("SKYDIVE_WAKE_WORD", "hey_anu"))
     wake_words: list[str] = field(

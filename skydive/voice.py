@@ -34,8 +34,14 @@ def audio_to_wav_bytes(audio, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds: float = 10.0,
                      threshold: float | None = None, stop_ev: threading.Event | None = None,
-                     on_level=None, device: int | None = None):
-    """Capture one spoken utterance from the mic without loading Whisper."""
+                     on_level=None, on_speech_start=None, on_partial_audio=None,
+                     partial_interval: float = 0.9, device: int | None = None):
+    """Capture one spoken utterance from the mic without loading Whisper.
+
+    Fires `on_speech_start()` immediately on speech onset (to snapshot the exact active browser
+    window/tab before the user switches tabs) and `on_partial_audio(wav_bytes)` every
+    `partial_interval` seconds while speaking for live STT captions.
+    """
     import collections
     import numpy as np
     import sounddevice as sd
@@ -55,6 +61,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
     active_frames = 0
     quiet = 0.0
     t0 = time.time()
+    last_partial_t = 0.0
     adaptive_thresh = threshold
 
     try:
@@ -97,6 +104,12 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                         chunks.extend(preroll)
                         active_frames = active_streak
                         quiet = 0.0
+                        last_partial_t = time.time()
+                        if on_speech_start:
+                            try:
+                                on_speech_start()
+                            except Exception:
+                                pass
                 else:
                     active_streak = 0
                 if not started and time.time() - t0 > wait_start:
@@ -108,6 +121,15 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                     quiet = 0.0
                 else:
                     quiet += block_sec
+                now = time.time()
+                if on_partial_audio and (now - last_partial_t >= partial_interval) and active_frames >= 4:
+                    last_partial_t = now
+                    try:
+                        snap = np.concatenate(chunks).astype("float32")
+                        snap16 = Listener._resample_to_16k(snap, sr)
+                        on_partial_audio(audio_to_wav_bytes(snap16))
+                    except Exception:
+                        pass
                 if quiet >= silence:
                     break
 
@@ -287,6 +309,13 @@ class Speaker:
                     self._synthesizing = False
                 self.text_q.task_done()
 
+    def _rate_to_pyttsx3(self) -> int:
+        try:
+            pct = int(self.rate.strip().replace("%", "").replace("+", ""))
+        except Exception:
+            pct = 100
+        return max(140, min(380, int(round(180 * (1.0 + pct / 100.0)))))
+
     def _play_worker(self) -> None:
         while True:
             gen, text, path = self.audio_q.get()
@@ -321,7 +350,7 @@ class Speaker:
                         if any(k in (v.name or "").lower() for k in ("zira", "hazel", "eva", "female", "girl")):
                             eng.setProperty("voice", v.id)
                             break
-                    eng.setProperty("rate", 190)
+                    eng.setProperty("rate", self._rate_to_pyttsx3())
                     eng.say(text)
                     eng.runAndWait()
             except Exception as e:

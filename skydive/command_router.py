@@ -14,6 +14,7 @@ from typing import Any
 
 from . import system_control as sc
 from .music_service import music_service
+from .tab_control import BrowserTarget, browser_tab_shortcut, close_captured_tab
 from .telemetry import new_request_id, tracker
 from .tools.desktop import find_browser_exe, open_url_in_browser
 
@@ -119,6 +120,37 @@ class CommandParser:
         low = cleaned.lower()
         # Normalize common synonyms
         norm = low.replace("wi fi", "wifi").replace("wi-fi", "wifi").replace("per cent", "percent")
+
+        # -------------------------------------------------- 0. Local Tab Control (highest priority, target-locked!)
+        if re.fullmatch(
+            r"(?:close\s+(?:this|the|current|active)?\s*tab|(?:is|ye|yeh)\s+tab\s+(?:ko\s+)?band(?:\s+kar(?:o| do)?)?|tab\s+band(?:\s+kar(?:o| do)?)?)",
+            norm,
+        ):
+            return Command(intent="close_tab", mode="action", raw=raw_text)
+        if re.fullmatch(r"(?:open\s+)?new\s+tab|naya\s+tab(?:\s+khol(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="new_tab", raw=raw_text)
+        if re.fullmatch(r"(?:reopen|undo\s+close|restore)\s+(?:closed\s+)?tab", norm):
+            return Command(intent="tab_shortcut", mode="action", query="reopen_tab", raw=raw_text)
+        if re.fullmatch(r"(?:next|switch)\s+tab|agla\s+tab", norm):
+            return Command(intent="tab_shortcut", mode="action", query="next_tab", raw=raw_text)
+        if re.fullmatch(r"(?:previous|prev|last)\s+tab|pichla\s+tab", norm):
+            return Command(intent="tab_shortcut", mode="action", query="prev_tab", raw=raw_text)
+        if re.fullmatch(r"(?:refresh|reload)(?:\s+(?:this|the|current)?\s*tab|\s+page)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="refresh", raw=raw_text)
+
+        # -------------------------------------------------- 0b. TTS Speaking Speed
+        if re.fullmatch(r"(?:speak\s+at\s+)?double\s+speed|speak\s+2x|2x\s+speed", norm):
+            return Command(intent="set_speech_speed", mode="absolute", query="2.0", raw=raw_text)
+        if re.fullmatch(r"speak\s+normally|normal\s+(?:speaking\s+)?speed|speak\s+1x|1x\s+speed", norm):
+            return Command(intent="set_speech_speed", mode="absolute", query="1.0", raw=raw_text)
+        if re.fullmatch(r"speak\s+faster|talk\s+faster|speed\s+up\s+(?:voice|speech)|tez\s+bolo", norm):
+            return Command(intent="adjust_speech_speed", mode="relative", delta=1, raw=raw_text)
+        if re.fullmatch(r"speak\s+slower|talk\s+slower|slow\s+down\s+(?:voice|speech)|dheere\s+bolo", norm):
+            return Command(intent="adjust_speech_speed", mode="relative", delta=-1, raw=raw_text)
+        m = re.search(r"(?:set\s+)?(?:speaking|speech|voice|tts)\s+(?:speed|rate)\s+(?:to\s+)?(1\.0|1\.25|1\.5|1\.75|2\.0|1|2)\s*x?", norm)
+        if m:
+            spd = float(m.group(1))
+            return Command(intent="set_speech_speed", mode="absolute", query=f"{spd:.2f}".rstrip("0").rstrip(".") if spd not in (1.0, 2.0) else f"{spd:.1f}", raw=raw_text)
 
         # -------------------------------------------------- 1. Volume
         if re.search(r"\b(what(?:'s| is).*volume|current volume|volume kitna|kitna volume)\b", norm):
@@ -345,7 +377,7 @@ class CommandEngine:
         with tracker.measure("intent.route", req_id=t0_req):
             return CommandParser.parse(text)
 
-    def try_execute(self, text: str, req_id: str = "") -> ExecutionResult | None:
+    def try_execute(self, text: str, req_id: str = "", target: BrowserTarget | None = None) -> ExecutionResult | None:
         rid = req_id or new_request_id()
         with tracker.measure("intent.route", req_id=rid):
             cmd = CommandParser.parse(text)
@@ -357,10 +389,34 @@ class CommandEngine:
             return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
 
         with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
-            return self._execute(cmd, rid)
+            return self._execute(cmd, rid, target=target)
 
-    def _execute(self, cmd: Command, rid: str) -> ExecutionResult:
+    def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None) -> ExecutionResult:
         intent = cmd.intent
+
+        # --- Target-locked Browser Tab Control (zero LLM, never closes wrong tab!)
+        if intent == "close_tab":
+            r = close_captured_tab(target=target, req_id=rid)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Could not close tab."), kind="error", data=r)
+            tab_name = r.get("tab_title", "tab")
+            short = tab_name[:34] + ("..." if len(tab_name) > 34 else "")
+            return ExecutionResult(True, intent, f"Closed {short}.", caption=f"Closed tab: {short}", data=r)
+
+        if intent == "tab_shortcut":
+            r = browser_tab_shortcut(cmd.query, target=target, req_id=rid)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Tab action failed."), kind="error", data=r)
+            nice = cmd.query.replace("_", " ").title()
+            return ExecutionResult(True, intent, f"Done: {nice}.", caption=f"{nice} ({r.get('browser', 'browser')})", data=r)
+
+        # --- TTS Speed Control (handled live by controller)
+        if intent in ("set_speech_speed", "adjust_speech_speed"):
+            return ExecutionResult(
+                True, intent, "Updating speaking speed.",
+                kind="speech_speed",
+                data={"mode": cmd.mode, "value": cmd.query, "delta": cmd.delta},
+            )
 
         # --- Volume
         if intent == "get_volume":

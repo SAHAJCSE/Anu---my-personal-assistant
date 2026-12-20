@@ -11,15 +11,31 @@ from .command_router import CommandEngine
 from .music_service import music_service
 from .providers import FREE_PROVIDERS, make_provider
 from .startup import is_autostart_enabled, set_autostart
+from .tab_control import BrowserTarget, capture_active_target
 from .telemetry import new_request_id, tracker
 import gc
 
+SPEED_PRESETS = [
+    ("1.0× (Normal)", 1.0, "+0%"),
+    ("1.25×", 1.25, "+25%"),
+    ("1.5×", 1.5, "+50%"),
+    ("1.75×", 1.75, "+75%"),
+    ("2.0× (Fast · Default)", 2.0, "+100%"),
+]
+SPEED_STEPS = [1.0, 1.25, 1.5, 1.75, 2.0]
+
+
+def speed_to_edge_rate(speed: float) -> str:
+    pct = max(0, min(150, int(round((speed - 1.0) * 100))))
+    return f"+{pct}%"
+
+
 VOICE_PRESETS = [
-    ("Ana · Cute Girl (US)", "en-US-AnaNeural", "+4Hz", "+8%"),
-    ("Maisie · Cute Girl (UK)", "en-GB-MaisieNeural", "+2Hz", "+8%"),
-    ("Neerja · Expressive (IN)", "en-IN-NeerjaExpressiveNeural", "+10Hz", "+8%"),
-    ("Neerja · Hinglish (IN)", "en-IN-NeerjaNeural", "+12Hz", "+8%"),
-    ("Jenny · Sweet (US)", "en-US-JennyNeural", "+8Hz", "+8%"),
+    ("Ana · Cute Girl (US)", "en-US-AnaNeural", "+4Hz", "+100%"),
+    ("Maisie · Cute Girl (UK)", "en-GB-MaisieNeural", "+2Hz", "+100%"),
+    ("Neerja · Expressive (IN)", "en-IN-NeerjaExpressiveNeural", "+10Hz", "+100%"),
+    ("Neerja · Hinglish (IN)", "en-IN-NeerjaNeural", "+12Hz", "+100%"),
+    ("Jenny · Sweet (US)", "en-US-JennyNeural", "+8Hz", "+100%"),
 ]
 
 MODEL_CHOICES = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
@@ -201,7 +217,13 @@ class AgentController:
         self.language = "hinglish"
         self.whisper_model = "base"
         self.tts_voice = "en-US-AnaNeural"
+        self.tts_speed = 2.0
         self.mic_device: int | None = None
+        self._captured_target: BrowserTarget | None = None
+        self._partial_lock = threading.Lock()
+        self._partial_latest: bytes | None = None
+        self._partial_busy = False
+        self._partial_gen = 0
         self.opacity = 0.94
         self.always_on_top = True
         self.position = "top"
@@ -258,6 +280,14 @@ class AgentController:
             if self.whisper_model not in WHISPER_CHOICES:
                 self.whisper_model = "base"
             self.tts_voice = mem.get_meta("tts_voice") or self.settings.tts_voice
+            saved_spd = mem.get_meta("tts_speed")
+            if saved_spd:
+                try:
+                    self.tts_speed = float(saved_spd)
+                except ValueError:
+                    self.tts_speed = 2.0
+            else:
+                self.tts_speed = 2.0
             self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
             self.voice_out = (mem.get_meta("voice_out") != "0")
             self.wake_word_enabled = (mem.get_meta("wake_word") != "0")
@@ -296,11 +326,12 @@ class AgentController:
             self._emit("prefs")
 
             try:
-                pitch, rate = self.settings.tts_pitch, self.settings.tts_rate
-                for _, vid, p, r in VOICE_PRESETS:
+                pitch = self.settings.tts_pitch
+                for _, vid, p, _r in VOICE_PRESETS:
                     if vid == self.tts_voice:
-                        pitch, rate = p, r
+                        pitch = p
                         break
+                rate = speed_to_edge_rate(self.tts_speed)
                 self.speaker = Speaker(
                     self.tts_voice,
                     pitch=pitch,
@@ -414,8 +445,97 @@ class AgentController:
         self._emit("state", "listening", self.listen_caption())
         threading.Thread(target=self._single_listen_worker, daemon=True, name="anu-listen").start()
 
+    def _snapshot_target(self) -> None:
+        """Capture exact active browser hwnd & tab title at the instant speech begins."""
+        self._captured_target = capture_active_target()
+
+    def _submit_partial_audio(self, wav_bytes: bytes) -> None:
+        """Single-slot non-blocking live partial STT caption worker (drops stale chunks)."""
+        with self._partial_lock:
+            self._partial_latest = wav_bytes
+            gen = self._partial_gen
+            if self._partial_busy:
+                return
+            self._partial_busy = True
+        threading.Thread(target=self._partial_worker, args=(gen,), daemon=True, name="anu-stt-partial").start()
+
+    def _partial_worker(self, start_gen: int) -> None:
+        from google.genai import types
+        while True:
+            with self._partial_lock:
+                wav = self._partial_latest
+                self._partial_latest = None
+                gen = self._partial_gen
+                if wav is None or self._closing:
+                    self._partial_busy = False
+                    return
+                if gen != start_gen:
+                    # A new utterance started while we were blocked in network I/O; adopt latest gen.
+                    start_gen = gen
+            try:
+                gc_client = self._gemini_client or (getattr(self.agent.provider, "client", None) if self.agent else None)
+                if gc_client is None:
+                    continue
+                lang_note = "English" if self.language == "english" else "English or Roman Hinglish"
+                r = gc_client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=[types.Content(role="user", parts=[
+                        types.Part.from_bytes(data=wav, mime_type="audio/wav"),
+                        types.Part(text=f"Transcribe this partial speech snippet strictly in {lang_note}. Output ONLY the spoken words, no quotes."),
+                    ])],
+                    config=types.GenerateContentConfig(max_output_tokens=36),
+                )
+                txt = (r.text or "").strip().strip('"\'')
+                if txt and gen == self._partial_gen and (self.listening_once or self.hands_free) and not self._closing:
+                    self._emit("stt_partial", txt)
+            except Exception:
+                pass
+
+    def _transcribe_final_audio(self, wav_bytes: bytes) -> str:
+        from google.genai import types
+        gc_client = self._gemini_client or (getattr(self.agent.provider, "client", None) if self.agent else None)
+        if gc_client is None:
+            return ""
+        lang_note = "English" if self.language == "english" else "English or Roman Hinglish"
+        with tracker.measure("asr.final"):
+            r = gc_client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=[types.Content(role="user", parts=[
+                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                    types.Part(text=f"Transcribe exactly what the user said strictly in {lang_note}. Output ONLY the words. If silence/noise, output empty string."),
+                ])],
+                config=types.GenerateContentConfig(max_output_tokens=48),
+            )
+        return (r.text or "").strip().strip('"\'')
+
+    def _handle_recorded_utterance(self, wav_bytes: bytes, target: BrowserTarget | None,
+                                   done_ev: threading.Event | None = None) -> None:
+        """Show finalized transcript immediately, then route local commands (<1ms) BEFORE LLM."""
+        with self._partial_lock:
+            self._partial_gen += 1
+            self._partial_latest = None
+        transcript = self._transcribe_final_audio(wav_bytes)
+        if self._hf_stop.is_set() or self._closing:
+            if done_ev:
+                done_ev.set()
+            return
+        if transcript:
+            cmd = self.engine.route(transcript)
+            if cmd is not None:
+                self._emit("stt_final", f"{transcript}  ·  Command recognized")
+                self.submit_prompt(transcript, done_ev=done_ev, target=target, preserve_caption=True)
+                return
+            self._emit("stt_final", transcript)
+            self.submit_prompt(transcript, done_ev=done_ev, target=target, preserve_caption=True)
+            return
+        self.submit_audio(wav_bytes, done_ev=done_ev)
+
     def _single_listen_worker(self) -> None:
         from .voice import audio_to_wav_bytes, play_chime, record_utterance
+        self._snapshot_target()
+        with self._partial_lock:
+            self._partial_gen += 1
+            self._partial_latest = None
         play_chime("start")
         try:
             with self._mic_lock:
@@ -424,6 +544,8 @@ class AgentController:
                     silence=0.45,
                     stop_ev=self._hf_stop,
                     on_level=lambda r: self._emit("level", r),
+                    on_speech_start=self._snapshot_target,
+                    on_partial_audio=self._submit_partial_audio,
                     device=self.mic_device,
                 )
             if self._hf_stop.is_set() or self._closing:
@@ -432,7 +554,7 @@ class AgentController:
                 self._emit("state", "idle", "")
                 return
             wav_bytes = audio_to_wav_bytes(audio)
-            self.submit_audio(wav_bytes)
+            self._handle_recorded_utterance(wav_bytes, target=self._captured_target)
         except Exception as e:
             self._emit("error", f"Mic error: {e}")
         finally:
@@ -484,6 +606,8 @@ class AgentController:
                         silence=0.45,
                         stop_ev=self._hf_stop,
                         on_level=lambda r: self._emit("level", r),
+                        on_speech_start=self._snapshot_target,
+                        on_partial_audio=self._submit_partial_audio,
                         device=self.mic_device,
                     )
                 err_streak = 0
@@ -503,7 +627,7 @@ class AgentController:
             shown_listening = False
             wav_bytes = audio_to_wav_bytes(audio)
             done_ev = threading.Event()
-            self.submit_audio(wav_bytes, done_ev)
+            self._handle_recorded_utterance(wav_bytes, target=self._captured_target, done_ev=done_ev)
             done_ev.wait()
             if self.speaker:
                 self.speaker.wait()
@@ -693,7 +817,7 @@ class AgentController:
                 if nxt:
                     self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
                     self.switch_provider(nxt)
-                    self._run_agent(seq, text, done_ev)
+                    self._run_agent_audio(seq, wav_bytes, done_ev)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
                 msg = f"{type(e).__name__}: {str(e)[:140]}"
@@ -706,7 +830,8 @@ class AgentController:
                 gc.collect()
             if done_ev:
                 done_ev.set()
-    def submit_prompt(self, text: str, done_ev: threading.Event | None = None) -> None:
+    def submit_prompt(self, text: str, done_ev: threading.Event | None = None,
+                      target: BrowserTarget | None = None, preserve_caption: bool = False) -> None:
         text = text.strip()
         if not text:
             if done_ev:
@@ -714,6 +839,7 @@ class AgentController:
             return
         self.last_prompt = text
         rid = new_request_id()
+        cap_target = target if target is not None else capture_active_target()
 
         # Module 5/8: Fast deterministic command router runs FIRST (zero LLM round-trip!).
         cmd = self.engine.route(text)
@@ -724,15 +850,15 @@ class AgentController:
             self._turn_seq += 1
             seq = self._turn_seq
             self.busy = True
-            self._emit("state", "working", f"{cmd.intent.replace('_', ' ').title()}...")
+            self._emit("state", "working", "__keep__" if preserve_caption else f"{cmd.intent.replace('_', ' ').title()}...")
             threading.Thread(
-                target=self._run_deterministic, args=(seq, text, rid, done_ev), daemon=True, name="anu-cmd"
+                target=self._run_deterministic, args=(seq, text, rid, cap_target, done_ev), daemon=True, name="anu-cmd"
             ).start()
             return
 
         if self.agent is None:
             self._pending_prompts.append((text, done_ev))
-            self._emit("state", "understanding", "Starting Anu...")
+            self._emit("state", "understanding", "__keep__" if preserve_caption else "Starting Anu...")
             return
 
         if self.speaker:
@@ -741,14 +867,28 @@ class AgentController:
         self._turn_seq += 1
         seq = self._turn_seq
         self.busy = True
-        self._emit("state", "understanding", "Understanding your request...")
+        self._emit("state", "understanding", "__keep__" if preserve_caption else "Understanding your request...")
         threading.Thread(target=self._run_agent, args=(seq, text, done_ev), daemon=True, name="anu-chat").start()
 
-    def _run_deterministic(self, seq: int, text: str, rid: str, done_ev: threading.Event | None) -> None:
+    def _run_deterministic(self, seq: int, text: str, rid: str, target: BrowserTarget | None,
+                           done_ev: threading.Event | None) -> None:
         try:
             with tracker.measure("total.command_to_action", req_id=rid):
-                res = self.engine.try_execute(text, req_id=rid)
+                res = self.engine.try_execute(text, req_id=rid, target=target)
             if seq != self._turn_seq or self._cancel_ev.is_set() or res is None:
+                return
+            if res.kind == "speech_speed":
+                mode = res.data.get("mode")
+                if mode == "absolute":
+                    spd = float(res.data.get("value") or 2.0)
+                else:
+                    delta = int(res.data.get("delta") or 1)
+                    idx = min(range(len(SPEED_STEPS)), key=lambda i: abs(SPEED_STEPS[i] - self.tts_speed))
+                    spd = SPEED_STEPS[max(0, min(len(SPEED_STEPS) - 1, idx + delta))]
+                self.set_pref("tts_speed", spd)
+                msg = f"Speaking speed set to {spd:g}x."
+                self._emit("completed", msg)
+                self.speak(msg)
                 return
             if res.kind == "minimize_ui":
                 self._emit("minimize_ui")
@@ -784,6 +924,9 @@ class AgentController:
     def cancel(self) -> None:
         self._cancel_ev.set()
         self.listening_once = False
+        with self._partial_lock:
+            self._partial_gen += 1
+            self._partial_latest = None
         if not self.hands_free:
             self._hf_stop.set()
         if self._pending_gate:
@@ -844,7 +987,7 @@ class AgentController:
                 if nxt:
                     self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
                     self.switch_provider(nxt)
-                    self._run_agent(seq, text, done_ev)
+                    self._run_agent_audio(seq, wav_bytes, done_ev)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
                 msg = f"{type(e).__name__}: {str(e)[:140]}"
@@ -906,12 +1049,24 @@ class AgentController:
             if self.speaker:
                 self.speaker.interrupt()
                 self.speaker.voice = self.tts_voice
-                for _, vid, p, r in VOICE_PRESETS:
+                for _, vid, p, _r in VOICE_PRESETS:
                     if vid == self.tts_voice:
-                        self.speaker.pitch, self.speaker.rate = p, r
+                        self.speaker.pitch = p
                         break
+                self.speaker.rate = speed_to_edge_rate(self.tts_speed)
             if self.mem:
                 self.mem.set_meta("tts_voice", self.tts_voice)
+        elif key == "tts_speed":
+            spd = float(value)
+            spd = min(SPEED_STEPS, key=lambda s: abs(s - spd))
+            self.tts_speed = spd
+            rate_str = speed_to_edge_rate(spd)
+            if self.speaker:
+                self.speaker.rate = rate_str
+            if self.settings:
+                self.settings.tts_rate = rate_str
+            if self.mem:
+                self.mem.set_meta("tts_speed", f"{spd:g}")
         elif key == "whisper_model":
             self.whisper_model = str(value)
             if self.mem:

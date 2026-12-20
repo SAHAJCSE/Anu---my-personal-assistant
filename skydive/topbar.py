@@ -594,13 +594,19 @@ class AnuFloatingUI:
             return
         if self.state == "listening":
             self.mic_wave.step(mode="mic")
+            delay = 33  # ~30 FPS synchronized with 32ms mic frames
         elif self.state == "understanding":
             self.think_orb.step()
+            delay = 55
         elif self.state == "working":
             self.spinner.step()
+            delay = 45
         elif self.state == "music" and self.ctrl.music_playing:
             self.music_wave.step(mode="music")
-        self.root.after(80, self._animate)
+            delay = 45
+        else:
+            delay = 80
+        self.root.after(delay, self._animate)
 
     # ------------------------------------------------------------------ Hotkeys & Drag
     def _bind_hotkeys(self) -> None:
@@ -929,20 +935,26 @@ class AnuFloatingUI:
         lcb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref(
             "language", next(code for l, code in LANGUAGE_CHOICES if l == self._lang_var.get())))
 
-        tk.Label(p, text="Cute Girl Voice", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
+        tk.Label(p, text="Voice (Verified Hindi, Hinglish & Soft Female)", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
         vrow = tk.Frame(p, bg=SET_BG)
-        vrow.pack(fill="x", pady=(0, 6))
+        vrow.pack(fill="x", pady=(0, 4))
         vlabels = [v[0] for v in VOICE_PRESETS]
         cur_v = next((v[0] for v in VOICE_PRESETS if v[1] == self.ctrl.tts_voice), vlabels[0])
         self._voice_var = tk.StringVar(value=cur_v)
-        vcb = ttk.Combobox(vrow, textvariable=self._voice_var, values=vlabels, state="readonly", width=22)
+        vcb = ttk.Combobox(vrow, textvariable=self._voice_var, values=vlabels, state="readonly", width=32)
         vcb.pack(side="left", fill="x", expand=True)
         vcb.bind("<<ComboboxSelected>>", self._on_voice_select)
-        tk.Button(vrow, text="Test", command=lambda: self.ctrl.speak("Hi! I am Anu, ready to help you!"),
-                  bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(6, 0))
+        tk.Button(vrow, text="▶ Preview", command=lambda: self.ctrl.preview_voice(),
+                  bg=SET_CARD, fg=self.accent, relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(6, 0))
+
+        tk.Label(
+            p,
+            text="Verified live: 4 Gemini v1beta TTS voices (Aoede, Kore, Zephyr, Vindemiatrix; auto-fallback on 429) + 11 free Edge-TTS Hindi/Hinglish voices. Note: Gemini Helium is a text model without TTS audio output.",
+            fg=MUTED, bg=SET_BG, font=("Segoe UI", 7), wraplength=490, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
 
         srow = tk.Frame(p, bg=SET_BG)
-        srow.pack(fill="x", pady=(2, 6))
+        srow.pack(fill="x", pady=(2, 4))
         tk.Label(srow, text="Speaking Speed:", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(side="left")
         spd_labels = [lbl for lbl, _, _ in SPEED_PRESETS]
         cur_spd = next((lbl for lbl, val, _ in SPEED_PRESETS if abs(val - self.ctrl.tts_speed) < 0.05), spd_labels[-1])
@@ -951,6 +963,48 @@ class AnuFloatingUI:
         scb.pack(side="left", padx=6)
         scb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref(
             "tts_speed", next(val for lbl, val, _ in SPEED_PRESETS if lbl == self._speed_var.get())))
+
+        # Pitch & Volume sliders (live, no restart)
+        prow = tk.Frame(p, bg=SET_BG)
+        prow.pack(fill="x", pady=(2, 2))
+        tk.Label(prow, text="Pitch (Hz):", fg=SUB, bg=SET_BG, font=("Segoe UI", 8), width=12, anchor="w").pack(side="left")
+        self._pitch_scale = tk.Scale(
+            prow, from_=-12, to=16, resolution=1, orient="horizontal",
+            bg=SET_BG, fg=TEXT, troughcolor=SET_CARD, highlightthickness=0, bd=0,
+            command=lambda val: self.ctrl.set_pref("tts_pitch_hz", int(float(val))),
+        )
+        self._pitch_scale.set(self.ctrl.tts_pitch_hz)
+        self._pitch_scale.pack(side="left", fill="x", expand=True)
+
+        volrow = tk.Frame(p, bg=SET_BG)
+        volrow.pack(fill="x", pady=(0, 6))
+        tk.Label(volrow, text="Voice Volume:", fg=SUB, bg=SET_BG, font=("Segoe UI", 8), width=12, anchor="w").pack(side="left")
+        self._vol_scale = tk.Scale(
+            volrow, from_=10, to=100, resolution=5, orient="horizontal",
+            bg=SET_BG, fg=TEXT, troughcolor=SET_CARD, highlightthickness=0, bd=0,
+            command=lambda val: self.ctrl.set_pref("tts_volume", int(float(val))),
+        )
+        self._vol_scale.set(self.ctrl.tts_volume)
+        self._vol_scale.pack(side="left", fill="x", expand=True)
+
+        # Compact Voice Library with per-voice Preview & Use buttons
+        tk.Label(p, text="Quick Voice Previews (Hindi / Hinglish / Multilingual / Soft Female)",
+                 fg=SUB, bg=SET_BG, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(4, 2))
+        vlib = tk.Frame(p, bg=SET_BG)
+        vlib.pack(fill="x", pady=(0, 6))
+        self._voice_use_btns: dict[str, tk.Button] = {}
+        for label, vid, _p, _r in VOICE_PRESETS:
+            row_v = tk.Frame(vlib, bg=SET_CARD, padx=8, pady=4, highlightbackground=PILL_LINE, highlightthickness=1)
+            row_v.pack(fill="x", pady=2)
+            tk.Label(row_v, text=label, fg=TEXT, bg=SET_CARD, font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True)
+            ub = tk.Button(row_v, text="Use", command=lambda v=vid, l=label: self._pick_voice_from_list(v, l),
+                           bg=self.accent if vid == self.ctrl.tts_voice else SET_ACTIVE,
+                           fg="#ffffff" if vid == self.ctrl.tts_voice else TEXT,
+                           relief="flat", font=("Segoe UI Semibold", 7), padx=8, pady=2, cursor="hand2")
+            ub.pack(side="right", padx=(4, 0))
+            self._voice_use_btns[vid] = ub
+            tk.Button(row_v, text="▶", command=lambda v=vid: self.ctrl.preview_voice(voice_id=v),
+                      bg=PILL_BG, fg=self.accent, relief="flat", font=("Segoe UI Semibold", 8), width=3, pady=1, cursor="hand2").pack(side="right")
 
         wrow = tk.Frame(p, bg=SET_BG)
         wrow.pack(fill="x", pady=(2, 4))
@@ -1062,11 +1116,26 @@ class AnuFloatingUI:
         dev = next((d for d, lbl in self._mic_choices if lbl == chosen), None)
         self.ctrl.set_pref("mic_device", dev)
 
+    def _sync_voice_buttons(self) -> None:
+        for v_id, btn in getattr(self, "_voice_use_btns", {}).items():
+            try:
+                active = (v_id == self.ctrl.tts_voice)
+                btn.configure(bg=self.accent if active else SET_ACTIVE, fg="#ffffff" if active else TEXT)
+            except Exception:
+                pass
+
     def _on_voice_select(self, _e=None) -> None:
         chosen = self._voice_var.get()
         vid = next((v[1] for v in VOICE_PRESETS if v[0] == chosen), VOICE_PRESETS[0][1])
         self.ctrl.set_pref("tts_voice", vid)
-        self.ctrl.speak("Voice updated! How do I sound now?")
+        self._sync_voice_buttons()
+        self.ctrl.preview_voice(voice_id=vid)
+
+    def _pick_voice_from_list(self, vid: str, label: str) -> None:
+        self._voice_var.set(label)
+        self.ctrl.set_pref("tts_voice", vid)
+        self._sync_voice_buttons()
+        self.ctrl.preview_voice(voice_id=vid)
 
     # ------------------------------------------------------------------ Event Queue
     def _drain_events(self) -> None:
@@ -1148,11 +1217,13 @@ class AnuFloatingUI:
                 self._show_gate(ev[1], ev[2])
         if latest_level is not None:
             self.mic_wave.set_level(latest_level)
+            if self.state == "listening":
+                self.mic_wave.step(mode="mic")
         if latest_live_cap is not None and (_t.monotonic() - self._last_cap_draw >= 0.11):
             self._last_cap_draw = _t.monotonic()
             self._full_reply_text = latest_live_cap
             self._show_caption(latest_live_cap, dot_color=self.accent, highlight_mode=bool(self._hl_timer))
-        self.root.after(25, self._drain_events)
+        self.root.after(16 if self.state == "listening" else 28, self._drain_events)
 
     def close(self) -> None:
         self.ctrl.shutdown()

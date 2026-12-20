@@ -203,7 +203,14 @@ class ToggleSwitch(tk.Canvas):
 
 
 class WaveformCanvas(tk.Canvas):
-    """Animated vertical bar waveform (drives off live mic RMS or gentle music motion)."""
+    """Real-time audio-reactive bar waveform with asymmetric smoothing and zero flicker.
+
+    Pre-allocates canvas line IDs once and updates coordinates in place (no delete('all') jitter).
+    - In `mode='mic'`, bars follow ACTUAL microphone RMS/peak/FFT energy directly and fall flat
+      when silent or when no fresh frame arrives within 160 ms (zero fake sine motion).
+    - In `mode='music'`, bars respond to real audio frames when provided, or subtle breathing
+      motion when playing external media without a direct sample tap.
+    """
 
     def __init__(self, parent, width: int = 190, height: int = 28, bars: int = 24,
                  bg: str = "#0c172a", color: str = "#e6f2ff", accent: str = "#5aaeff"):
@@ -212,34 +219,103 @@ class WaveformCanvas(tk.Canvas):
         self._color, self._accent = color, accent
         self._phase = 0.0
         self._rms = 0.0
-        self._draw_bars()
+        self._cur = [0.0] * bars
+        self._target = [0.0] * bars
+        self._last_frame_ts = 0.0
+        self._line_ids: list[int] = []
+        self._init_bars()
 
-    def set_level(self, rms: float) -> None:
-        self._rms = max(0.0, min(1.0, rms * 18.0))
-
-    def step(self, mode: str = "mic") -> None:
-        self._phase += 0.28 if mode == "mic" else 0.16
-        self._rms *= 0.88
-        self._draw_bars(mode=mode)
-
-    def _draw_bars(self, mode: str = "mic") -> None:
+    def _init_bars(self) -> None:
         self.delete("all")
+        self._line_ids.clear()
         mid_y = self._height / 2
         gap = self._width / max(1, self._bars)
         bar_w = max(2.0, gap * 0.45)
         for i in range(self._bars):
-            dist = abs(i - (self._bars - 1) / 2) / max(1, self._bars / 2)
-            envelope = max(0.18, 1.0 - dist * 0.85)
-            wave = 0.45 + 0.55 * abs(math.sin(self._phase + i * 0.52))
-            if mode == "mic":
-                amp = max(0.14, min(1.0, (0.22 + self._rms * 0.95) * wave * envelope))
+            x = i * gap + gap / 2
+            lid = self.create_line(x, mid_y - 1.5, x, mid_y + 1.5,
+                                   width=bar_w, fill=self._color, capstyle="round")
+            self._line_ids.append(lid)
+
+    def set_level(self, level) -> None:
+        """Accept either an AudioLevelFrame (preferred) or a raw scalar RMS float."""
+        import time as _t
+        now = _t.monotonic()
+        self._last_frame_ts = now
+
+        bands = getattr(level, "bands", None)
+        if bands is not None:
+            self._rms = float(getattr(level, "energy", 0.0))
+            n = len(bands)
+            if n == self._bars:
+                self._target = [max(0.0, min(1.0, float(v))) for v in bands]
             else:
-                amp = max(0.16, min(0.95, (0.35 + 0.55 * wave) * envelope))
-            half_h = max(1.5, amp * (self._height * 0.44))
-            x = i * gap + (gap - bar_w) / 2
-            col = self._accent if (0.35 < dist < 0.72 and mode == "music") else self._color
-            self.create_line(x + bar_w / 2, mid_y - half_h, x + bar_w / 2, mid_y + half_h,
-                             width=bar_w, fill=col, capstyle="round")
+                self._target = [
+                    max(0.0, min(1.0, float(bands[int(i * n / self._bars)])))
+                    for i in range(self._bars)
+                ]
+            return
+
+        # Scalar float RMS fallback (with soft compression & noise gate)
+        raw = float(level)
+        if raw < 0.0045:
+            energy = 0.0
+        else:
+            energy = min(1.0, math.pow((raw - 0.0035) / 0.065, 0.6))
+        self._rms = energy
+        mid = (self._bars - 1) / 2
+        self._target = [
+            energy * max(0.22, 1.0 - (abs(i - mid) / max(1, mid)) * 0.78)
+            for i in range(self._bars)
+        ]
+
+    def reset_idle(self) -> None:
+        self._rms = 0.0
+        self._target = [0.0] * self._bars
+
+    def step(self, mode: str = "mic") -> None:
+        import time as _t
+        now = _t.monotonic()
+        mid_y = self._height / 2
+        gap = self._width / max(1, self._bars)
+        bar_w = max(2.0, gap * 0.45)
+
+        if mode == "mic":
+            # Stale-frame guard: if mic stream paused/stopped >160ms ago, drop cleanly to rest
+            if self._last_frame_ts == 0.0 or (now - self._last_frame_ts) > 0.16:
+                self._target = [0.0] * self._bars
+                self._rms = 0.0
+            targets = self._target
+            attack, release = 0.68, 0.28  # crisp rise, smooth natural fall
+        else:
+            # Music state: gentle visual pulse when external media has no sample tap
+            self._phase += 0.16
+            if self._last_frame_ts and (now - self._last_frame_ts) <= 0.2:
+                targets = self._target
+            else:
+                targets = [
+                    max(0.10, min(0.85, (0.28 + 0.42 * abs(math.sin(self._phase + i * 0.45))) * max(0.2, 1.0 - abs(i - (self._bars - 1) / 2) / max(1, self._bars / 2) * 0.8)))
+                    for i in range(self._bars)
+                ]
+            attack, release = 0.40, 0.22
+
+        for i in range(self._bars):
+            tgt = targets[i]
+            cur = self._cur[i]
+            alpha = attack if tgt > cur else release
+            nxt = cur + (tgt - cur) * alpha
+            if nxt < 0.012:
+                nxt = 0.0
+            self._cur[i] = nxt
+
+            half_h = 1.6 + nxt * (self._height * 0.44 - 1.6)
+            x = i * gap + gap / 2
+            dist = abs(i - (self._bars - 1) / 2) / max(1, self._bars / 2)
+            col = self._accent if (mode == "music" and 0.35 < dist < 0.72) else (
+                self._accent if (mode == "mic" and nxt > 0.55) else self._color
+            )
+            self.coords(self._line_ids[i], x, mid_y - half_h, x, mid_y + half_h)
+            self.itemconfigure(self._line_ids[i], fill=col, width=bar_w)
 
 
 class SpinnerCanvas(tk.Canvas):

@@ -30,13 +30,36 @@ def speed_to_edge_rate(speed: float) -> str:
     return f"+{pct}%"
 
 
+def pitch_hz_to_edge(hz: int | float) -> str:
+    v = max(-20, min(20, int(round(hz))))
+    return f"+{v}Hz" if v >= 0 else f"{v}Hz"
+
+
+# All 15 voices below were live-verified against Gemini v1beta TTS or Edge-TTS on 2026-12-21.
+# Gemini Helium (gemini-helium / gemini-4-helium) is a text model without TTS audio output and is NOT listed here.
 VOICE_PRESETS = [
+    # --- Gemini v1beta Neural TTS (ultra-realistic, native Hinglish/Hindi-English switching; free-tier rate limit applies)
+    ("Aoede · Gemini TTS (Warm Hinglish)", "gemini:Aoede", "+0Hz", "+100%"),
+    ("Kore · Gemini TTS (Calm Soft Female)", "gemini:Kore", "+0Hz", "+100%"),
+    ("Zephyr · Gemini TTS (Bright Friendly)", "gemini:Zephyr", "+0Hz", "+100%"),
+    ("Vindemiatrix · Gemini TTS (Gentle Smooth)", "gemini:Vindemiatrix", "+0Hz", "+100%"),
+    # --- Edge Neural TTS · Hindi & Indian Hinglish (Free, Unlimited, Low-Latency)
+    ("Swara · Hindi (Natural Female, IN)", "hi-IN-SwaraNeural", "+0Hz", "+100%"),
+    ("Neerja Expressive · Hinglish (Warm, IN)", "en-IN-NeerjaExpressiveNeural", "+4Hz", "+100%"),
+    ("Neerja · Hinglish (Clear, IN)", "en-IN-NeerjaNeural", "+6Hz", "+100%"),
+    # --- Edge Neural TTS · Multilingual Hindi-English Switching (Free, Unlimited)
+    ("Ava Multilingual · Smooth EN/HI Switch", "en-US-AvaMultilingualNeural", "+2Hz", "+100%"),
+    ("Emma Multilingual · Soft EN/HI Switch", "en-US-EmmaMultilingualNeural", "+2Hz", "+100%"),
+    # --- Edge Neural TTS · Soft Conversational Feminine (Free, Unlimited)
+    ("Jenny · Sweet & Warm (US)", "en-US-JennyNeural", "+4Hz", "+100%"),
+    ("Aria · Expressive Soft (US)", "en-US-AriaNeural", "+2Hz", "+100%"),
     ("Ana · Cute Girl (US)", "en-US-AnaNeural", "+4Hz", "+100%"),
+    ("Sonia · Warm Clear (UK)", "en-GB-SoniaNeural", "+2Hz", "+100%"),
     ("Maisie · Cute Girl (UK)", "en-GB-MaisieNeural", "+2Hz", "+100%"),
-    ("Neerja · Expressive (IN)", "en-IN-NeerjaExpressiveNeural", "+10Hz", "+100%"),
-    ("Neerja · Hinglish (IN)", "en-IN-NeerjaNeural", "+12Hz", "+100%"),
-    ("Jenny · Sweet (US)", "en-US-JennyNeural", "+8Hz", "+100%"),
+    ("Libby · Gentle Friendly (UK)", "en-GB-LibbyNeural", "+2Hz", "+100%"),
 ]
+
+VOICE_PREVIEW_SAMPLE = "Hi Sahaj! Aaj main tumhari help karungi, smoothly English aur Hindi dono mein baat kar sakti hoon."
 
 MODEL_CHOICES = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
 WHISPER_CHOICES = ["tiny", "base", "small"]
@@ -217,8 +240,10 @@ class AgentController:
         self.auto_memory = True
         self.language = "hinglish"
         self.whisper_model = "base"
-        self.tts_voice = "en-US-AnaNeural"
+        self.tts_voice = "en-IN-NeerjaExpressiveNeural"
         self.tts_speed = 2.0
+        self.tts_pitch_hz = 4
+        self.tts_volume = 100
         self.mic_device: int | None = None
         self._captured_target: BrowserTarget | None = None
         self._partial_lock = threading.Lock()
@@ -290,6 +315,18 @@ class AgentController:
                     self.tts_speed = 2.0
             else:
                 self.tts_speed = 2.0
+            saved_pitch = mem.get_meta("tts_pitch_hz")
+            if saved_pitch is not None:
+                try:
+                    self.tts_pitch_hz = max(-16, min(16, int(saved_pitch)))
+                except ValueError:
+                    self.tts_pitch_hz = 4
+            saved_vol = mem.get_meta("tts_volume")
+            if saved_vol is not None:
+                try:
+                    self.tts_volume = max(0, min(100, int(saved_vol)))
+                except ValueError:
+                    self.tts_volume = 100
             self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
             self.voice_out = (mem.get_meta("voice_out") != "0")
             self.wake_word_enabled = (mem.get_meta("wake_word") != "0")
@@ -328,16 +365,14 @@ class AgentController:
             self._emit("prefs")
 
             try:
-                pitch = self.settings.tts_pitch
-                for _, vid, p, _r in VOICE_PRESETS:
-                    if vid == self.tts_voice:
-                        pitch = p
-                        break
+                pitch = pitch_hz_to_edge(self.tts_pitch_hz)
                 rate = speed_to_edge_rate(self.tts_speed)
                 self.speaker = Speaker(
                     self.tts_voice,
                     pitch=pitch,
                     rate=rate,
+                    volume=self.tts_volume / 100.0,
+                    gemini_api_key=self.settings.gemini_api_key,
                     on_chunk=lambda txt, dur: self._emit("speak_chunk", txt, dur),
                 )
             except Exception:
@@ -419,6 +454,18 @@ class AgentController:
     def speak(self, text: str) -> None:
         if self.voice_out and self.speaker and text.strip():
             self.speaker.say(text)
+
+    def preview_voice(self, voice_id: str | None = None, text: str | None = None) -> None:
+        if not self.speaker:
+            return
+        vid = voice_id or self.tts_voice
+        self.speaker.preview(
+            text or VOICE_PREVIEW_SAMPLE,
+            voice=vid,
+            pitch=pitch_hz_to_edge(self.tts_pitch_hz),
+            rate=speed_to_edge_rate(self.tts_speed),
+            volume=self.tts_volume / 100.0,
+        )
 
     def listen_caption(self) -> str:
         return "Bolo, main sun raha hoon..." if self.language == "hinglish" else "Listening... speak now"
@@ -1124,13 +1171,28 @@ class AgentController:
             if self.speaker:
                 self.speaker.interrupt()
                 self.speaker.voice = self.tts_voice
-                for _, vid, p, _r in VOICE_PRESETS:
-                    if vid == self.tts_voice:
-                        self.speaker.pitch = p
-                        break
+                self.speaker.pitch = pitch_hz_to_edge(self.tts_pitch_hz)
                 self.speaker.rate = speed_to_edge_rate(self.tts_speed)
+                if hasattr(self.speaker, "set_volume"):
+                    self.speaker.set_volume(self.tts_volume / 100.0)
             if self.mem:
                 self.mem.set_meta("tts_voice", self.tts_voice)
+        elif key == "tts_pitch_hz":
+            self.tts_pitch_hz = max(-16, min(16, int(round(float(value)))))
+            pitch_str = pitch_hz_to_edge(self.tts_pitch_hz)
+            if self.speaker:
+                self.speaker.pitch = pitch_str
+            if self.settings:
+                self.settings.tts_pitch = pitch_str
+            if self.mem:
+                self.mem.set_meta("tts_pitch_hz", str(self.tts_pitch_hz))
+        elif key == "tts_volume":
+            self.tts_volume = max(0, min(100, int(round(float(value)))))
+            if self.speaker:
+                if hasattr(self.speaker, "set_volume"):
+                    self.speaker.set_volume(self.tts_volume / 100.0)
+            if self.mem:
+                self.mem.set_meta("tts_volume", str(self.tts_volume))
         elif key == "tts_speed":
             spd = float(value)
             spd = min(SPEED_STEPS, key=lambda s: abs(s - spd))

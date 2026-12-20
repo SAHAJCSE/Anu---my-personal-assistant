@@ -51,9 +51,11 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
         sr = int(dev.get("default_samplerate") or SAMPLE_RATE)
     except Exception:
         sr = SAMPLE_RATE
-    block_sec = 0.08
+    from .audio_level import AudioLevelTracker
+    block_sec = 0.032  # ~31 Hz real-time updates for crisp bar sync
     block = int(sr * block_sec)
-    preroll = collections.deque(maxlen=5)  # ~0.4s pre-roll so first word is never clipped
+    preroll = collections.deque(maxlen=12)  # ~0.38s pre-roll so first word is never clipped
+    level_tracker = AudioLevelTracker(bars=28, sample_rate=sr) if on_level else None
     chunks = []
     ambient = []
     started = False
@@ -78,18 +80,18 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
             data, _ = st.read(block)
             mono = data[:, 0].copy()
             rms = float(np.sqrt(np.mean(mono ** 2)))
-            if on_level:
+            if on_level and level_tracker is not None:
                 try:
-                    on_level(rms)
+                    on_level(level_tracker.analyze(mono, sample_rate=sr))
                 except Exception:
                     pass
 
-            if not started and adaptive_thresh is None and len(ambient) < 3:
+            if not started and adaptive_thresh is None and len(ambient) < 6:
                 ambient.append(rms)
                 preroll.append(mono)
-                if len(ambient) == 3:
+                if len(ambient) == 6:
                     floor = float(np.median(ambient))
-                    adaptive_thresh = max(0.006, min(0.035, floor * 2.4))
+                    adaptive_thresh = max(0.0055, min(0.035, floor * 2.3))
                 continue
 
             cur_thresh = adaptive_thresh if adaptive_thresh is not None else 0.010
@@ -99,7 +101,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 preroll.append(mono)
                 if is_loud:
                     active_streak += 1
-                    if active_streak >= 2 or rms > cur_thresh * 2.0:
+                    if active_streak >= 3 or rms > cur_thresh * 2.0:
                         started = True
                         chunks.extend(preroll)
                         active_frames = active_streak
@@ -122,7 +124,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 else:
                     quiet += block_sec
                 now = time.time()
-                if on_partial_audio and (now - last_partial_t >= partial_interval) and active_frames >= 4:
+                if on_partial_audio and (now - last_partial_t >= partial_interval) and active_frames >= 8:
                     last_partial_t = now
                     try:
                         snap = np.concatenate(chunks).astype("float32")
@@ -133,7 +135,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 if quiet >= silence:
                     break
 
-    if not chunks or active_frames < 3:
+    if not chunks or active_frames < 5:
         return None
     audio = np.concatenate(chunks).astype("float32")
     return Listener._resample_to_16k(audio, sr)
@@ -176,10 +178,23 @@ def play_chime(kind: str = "start") -> None:
 
 
 class Speaker:
-    """Gapless multi-threaded TTS speaker with persistent event loop, retries, and SDL2 audio chaining."""
+    """Gapless multi-threaded dual-engine TTS (Edge Neural TTS + Gemini v1beta TTS) with instant switching.
 
-    def __init__(self, voice: str, pitch: str = "+0Hz", rate: str = "+0%", on_chunk=None):
-        self.voice, self.pitch, self.rate, self.gen = voice, pitch, rate, 0
+    Supports:
+    - Edge-TTS voices (e.g. 'hi-IN-SwaraNeural', 'en-IN-NeerjaExpressiveNeural', 'en-US-AvaMultilingualNeural')
+      with independent native rate (+0%..+100%), pitch (-12Hz..+16Hz), and volume control.
+    - Gemini v1beta TTS voices prefixed with 'gemini:' (verified: 'gemini:Aoede', 'gemini:Kore',
+      'gemini:Zephyr', 'gemini:Vindemiatrix') with automatic Edge-TTS fallback on 429/offline.
+    """
+
+    def __init__(self, voice: str, pitch: str = "+0Hz", rate: str = "+0%", volume: float = 1.0,
+                 gemini_api_key: str = "", on_chunk=None):
+        self.voice = voice
+        self.pitch = pitch
+        self.rate = rate
+        self.volume = max(0.0, min(1.0, float(volume)))
+        self.gemini_api_key = gemini_api_key
+        self.gen = 0
         self.on_chunk = on_chunk
         self.text_q: queue.Queue = queue.Queue()
         self.audio_q: queue.Queue = queue.Queue()
@@ -187,20 +202,48 @@ class Speaker:
         self._playing = False
         self._pygame = None
         self._channel = None
+        self._gemini_client = None
         try:
             import pygame
             pygame.mixer.init()
             self._pygame = pygame
             self._channel = pygame.mixer.Channel(0)
+            self._channel.set_volume(self.volume)
         except Exception:
             pass
         threading.Thread(target=self._synth_worker, daemon=True, name="skydive-tts-synth").start()
         threading.Thread(target=self._play_worker, daemon=True, name="skydive-tts-play").start()
 
+    def set_volume(self, volume: float) -> None:
+        self.volume = max(0.0, min(1.0, float(volume)))
+        if self._channel:
+            try:
+                self._channel.set_volume(self.volume)
+            except Exception:
+                pass
+
+    def preview(self, text: str, voice: str, pitch: str | None = None,
+                rate: str | None = None, volume: float | None = None) -> None:
+        """Preview a specific voice immediately without permanently changing saved settings."""
+        self.interrupt()
+        cleaned = _clean_for_speech(text)
+        if not cleaned:
+            return
+        self.text_q.put((
+            self.gen,
+            cleaned,
+            {
+                "voice": voice,
+                "pitch": pitch if pitch is not None else self.pitch,
+                "rate": rate if rate is not None else self.rate,
+                "volume": volume if volume is not None else self.volume,
+            },
+        ))
+
     def say(self, text: str) -> None:
         cleaned = _clean_for_speech(text)
         if cleaned:
-            self.text_q.put((self.gen, cleaned))
+            self.text_q.put((self.gen, cleaned, None))
 
     def interrupt(self) -> None:
         self.gen += 1
@@ -210,7 +253,7 @@ class Speaker:
             while True:
                 try:
                     item = q.get_nowait()
-                    if isinstance(item, tuple) and len(item) == 3 and isinstance(item[2], str) and os.path.exists(item[2]):
+                    if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], str) and os.path.exists(item[2]):
                         try:
                             os.remove(item[2])
                         except OSError:
@@ -248,17 +291,87 @@ class Speaker:
             or not self.audio_q.empty()
         )
 
-    async def _edge_save_with_retry(self, text: str, path: str) -> bool:
+    def _get_gemini_tts_client(self):
+        if self._gemini_client is not None:
+            return self._gemini_client
+        key = self.gemini_api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
+        if not key:
+            return None
+        try:
+            from google import genai
+            self._gemini_client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+            return self._gemini_client
+        except Exception:
+            return None
+
+    def _gemini_tts_save_wav(self, text: str, voice_name: str, path: str, rate: str) -> bool:
+        """Synthesize natural Hinglish/Hindi speech via Gemini v1beta TTS (24kHz PCM -> WAV)."""
+        import wave
+        client = self._get_gemini_tts_client()
+        if client is None:
+            return False
+        try:
+            pct = int(rate.strip().replace("%", "").replace("+", ""))
+        except Exception:
+            pct = 0
+        if pct >= 75:
+            pace = "fast and lively (around 2x conversational speed, still crystal clear)"
+        elif pct >= 40:
+            pace = "brisk, upbeat conversational pace"
+        elif pct >= 15:
+            pace = "slightly brisk, natural pace"
+        else:
+            pace = "normal relaxed conversational pace"
+        try:
+            from google.genai import types
+            prompt = (
+                f"Speak the following text naturally in a soft, warm, realistic, caring feminine voice "
+                f"with smooth Indian Hindi-English (Hinglish) switching and {pace}. "
+                f"Output ONLY the spoken words:\n{text}"
+            )
+            r = client.models.generate_content(
+                model="gemini-2.5-flash-preview-tts",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                        )
+                    ),
+                ),
+            )
+            parts = r.candidates[0].content.parts if r.candidates and r.candidates[0].content else []
+            pcm = b"".join(p.inline_data.data for p in parts if p.inline_data and p.inline_data.data)
+            if len(pcm) < 200:
+                return False
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(pcm)
+            return True
+        except Exception:
+            return False
+
+    async def _edge_save_with_retry(self, text: str, path: str, voice: str | None = None,
+                                    rate: str | None = None, pitch: str | None = None) -> bool:
         import asyncio
         import edge_tts
 
-        voices = [self.voice]
-        if self.voice != "en-IN-NeerjaNeural":
+        use_voice = voice or self.voice
+        if use_voice.startswith("gemini:"):
+            use_voice = "en-IN-NeerjaExpressiveNeural"
+        use_rate = rate if rate is not None else self.rate
+        use_pitch = pitch if pitch is not None else self.pitch
+
+        voices = [use_voice]
+        if use_voice != "en-IN-NeerjaNeural":
             voices.append("en-IN-NeerjaNeural")
         for attempt in range(3):
             v = voices[min(attempt, len(voices) - 1)]
             try:
-                await edge_tts.Communicate(text, v, rate=self.rate, pitch=self.pitch).save(path)
+                await edge_tts.Communicate(text, v, rate=use_rate, pitch=use_pitch).save(path)
                 if os.path.exists(path) and os.path.getsize(path) > 100:
                     return True
             except Exception:
@@ -271,39 +384,67 @@ class Speaker:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         while True:
-            gen, text = self.text_q.get()
+            item = self.text_q.get()
+            if len(item) == 3:
+                gen, text, ov = item
+            else:
+                gen, text = item
+                ov = None
             self._synthesizing = True
             try:
                 if gen != self.gen:
                     continue
                 if self._pygame:
-                    # Coalesce any extra queued chunks already waiting so Edge-TTS gets ONE continuous fluent call!
                     merged = [text]
-                    while len(" ".join(merged)) < 260:
-                        try:
-                            n_gen, n_text = self.text_q.get_nowait()
-                            self.text_q.task_done()
-                            if n_gen == gen:
-                                merged.append(n_text)
-                        except queue.Empty:
-                            break
+                    if ov is None:
+                        while len(" ".join(merged)) < 260:
+                            try:
+                                nxt = self.text_q.get_nowait()
+                                self.text_q.task_done()
+                                n_gen, n_text = nxt[0], nxt[1]
+                                if n_gen == gen:
+                                    merged.append(n_text)
+                            except queue.Empty:
+                                break
                     full_text = " ".join(merged)
-                    fd, path = tempfile.mkstemp(suffix=".mp3")
-                    os.close(fd)
-                    ok = loop.run_until_complete(self._edge_save_with_retry(full_text, path))
+                    use_voice = (ov["voice"] if ov else self.voice) or "en-IN-NeerjaExpressiveNeural"
+                    use_rate = ov["rate"] if ov else self.rate
+                    use_pitch = ov["pitch"] if ov else self.pitch
+                    use_vol = ov["volume"] if ov else self.volume
+
+                    ok = False
+                    path = ""
+                    if use_voice.startswith("gemini:"):
+                        g_name = use_voice.split(":", 1)[1].strip()
+                        fd, path = tempfile.mkstemp(suffix=".wav")
+                        os.close(fd)
+                        ok = self._gemini_tts_save_wav(full_text, g_name, path, rate=use_rate)
+                        if not ok and os.path.exists(path):
+                            try:
+                                os.remove(path)
+                            except OSError:
+                                pass
+
+                    if not ok:
+                        fd, path = tempfile.mkstemp(suffix=".mp3")
+                        os.close(fd)
+                        edge_v = "en-IN-NeerjaExpressiveNeural" if use_voice.startswith("gemini:") else use_voice
+                        ok = loop.run_until_complete(
+                            self._edge_save_with_retry(full_text, path, voice=edge_v, rate=use_rate, pitch=use_pitch)
+                        )
+
                     if ok and gen == self.gen:
-                        self.audio_q.put((gen, full_text, path))
+                        self.audio_q.put((gen, full_text, path, use_vol))
                     else:
-                        if os.path.exists(path):
+                        if path and os.path.exists(path):
                             try:
                                 os.remove(path)
                             except OSError:
                                 pass
                         if not ok and gen == self.gen:
-                            # Never drop speech silently: fall back to offline pyttsx3
-                            self.audio_q.put((gen, full_text, None))
+                            self.audio_q.put((gen, full_text, None, use_vol))
                 else:
-                    self.audio_q.put((gen, text, None))
+                    self.audio_q.put((gen, text, None, self.volume))
             finally:
                 if self.text_q.empty():
                     self._synthesizing = False
@@ -318,7 +459,12 @@ class Speaker:
 
     def _play_worker(self) -> None:
         while True:
-            gen, text, path = self.audio_q.get()
+            item = self.audio_q.get()
+            if len(item) == 4:
+                gen, text, path, vol = item
+            else:
+                gen, text, path = item
+                vol = self.volume
             self._playing = True
             try:
                 if gen != self.gen:
@@ -331,10 +477,10 @@ class Speaker:
                             self.on_chunk(text, dur)
                         except Exception:
                             pass
-                    # Wait only while current clip finishes, then start immediately with zero load/unload gap
                     while self._channel.get_busy() and gen == self.gen:
                         time.sleep(0.015)
                     if gen == self.gen:
+                        self._channel.set_volume(max(0.0, min(1.0, float(vol))))
                         self._channel.play(snd)
                         while self._channel.get_busy() and gen == self.gen:
                             time.sleep(0.02)

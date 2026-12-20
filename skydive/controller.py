@@ -75,6 +75,8 @@ def describe_tool_action(name: str, args: dict[str, Any] | None) -> tuple[str, s
         return "Checking open windows...", "Checking open windows..."
     if name == "browser_action":
         act = str(a.get("action", "action")).replace("_", " ")
+        if act == "close tab":
+            return "Closing tab...", "Closing browser tab..."
         return f"Browser · {act}", f"Performing browser {act}..."
     if name == "search_web":
         q = str(a.get("query", "")).strip()

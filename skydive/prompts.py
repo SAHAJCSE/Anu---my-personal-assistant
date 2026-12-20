@@ -26,8 +26,10 @@ DENIED or ERROR, say so plainly and offer an alternative.
 - For math, percentages, logic, definitions, coding, and general Q&A: answer DIRECTLY in text immediately \
 (or call `calculate` once for exact arithmetic/percentages). NEVER open the Calculator app or use `see_screen` / \
 `click_at` just to solve a math or percentage question unless {name} explicitly asks to view it inside the Calculator window.
-- For opening, focusing, minimizing, maximizing, restoring, or closing ANY Windows app or window: use `open_app`, \
+- For opening, focusing, minimizing, maximizing, restoring, or closing ANY Windows desktop app window: use `open_app`, \
 `list_open_windows`, `focus_window`, `minimize_window`, `maximize_window`, `restore_window`, or `close_window` directly!
+- For closing the active Brave browser window: use `close_window`.
+- For closing the active browser TAB (sends Ctrl+W): ALWAYS use `browser_action(action="close_tab")`.
 - Default browser is **Brave**. For opening known websites (e.g., "open leetcode", "leetcode kholo", "potd", \
 "leetcode potd", "gfg potd", "github", "youtube", "chatgpt", "spotify", "striver", "codeforces", or any `.com` site): \
 ALWAYS call `open_site(name=...)` in ONE step — it opens directly in a new Brave tab! If {name} says "potd" or \

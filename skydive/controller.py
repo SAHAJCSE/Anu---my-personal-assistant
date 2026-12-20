@@ -232,7 +232,7 @@ class AgentController:
             self.settings.language = self.language
             self.whisper_model = mem.get_meta("whisper_model") or self.settings.whisper_model
             if self.whisper_model not in WHISPER_CHOICES:
-                self.whisper_model = "base"
+self.whisper_model = "tiny"
             self.tts_voice = mem.get_meta("tts_voice") or self.settings.tts_voice
             self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
             self.voice_out = (mem.get_meta("voice_out") != "0")
@@ -456,7 +456,7 @@ class AgentController:
             try:
                 with self._mic_lock:
                     audio = record_utterance(
-                        wait_start=4.5,
+                        wait_start=2.5,
                         silence=0.45,
                         stop_ev=self._hf_stop,
                         on_level=lambda r: self._emit("level", r),
@@ -566,9 +566,9 @@ class AgentController:
                     continue
                 try:
                     audio = record_utterance(
-                        wait_start=3.5,
+                        wait_start=2.0,
                         silence=0.45,
-                        max_seconds=4.5,
+                        max_seconds=4.0,
                         threshold=None,  # adaptive mic threshold so normal-volume "hii anu" wakes reliably
                         stop_ev=self._wake_stop,
                         device=self.mic_device,

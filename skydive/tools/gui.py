@@ -224,6 +224,8 @@ _SITE_SHORTCUTS = {
     "supabase": "https://supabase.com/dashboard",
     "drive": "https://drive.google.com",
     "calendar": "https://calendar.google.com",
+    "saiyara": "https://www.youtube.com/watch?v=BSJa1UytM8w&list=RDBSJa1UytM8w&start_radio=1",
+    "fav": "https://www.youtube.com/watch?v=BSJa1UytM8w&list=RDBSJa1UytM8w&start_radio=1",
 }
 
 

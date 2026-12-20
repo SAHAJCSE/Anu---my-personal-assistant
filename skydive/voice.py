@@ -32,7 +32,7 @@ def audio_to_wav_bytes(audio, sample_rate: int = SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
-def record_utterance(wait_start: float = 6.0, silence: float = 0.65, max_seconds: float = 18.0,
+def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds: float = 10.0,
                      threshold: float | None = None, stop_ev: threading.Event | None = None,
                      on_level=None, device: int | None = None):
     """Capture one spoken utterance from the mic without loading Whisper."""

@@ -1,0 +1,12 @@
+# Core (required)
+google-genai>=1.0.0          # Gemini (default brain)
+python-dotenv>=1.0.0
+PyYAML>=6.0
+requests>=2.31.0
+pyautogui>=0.9.54
+pillow>=10.0
+mss>=9.0
+
+# Voice (optional) - install with: pip install -r requirements-voice.txt
+# Dev
+pytest>=8.0

@@ -1,0 +1,943 @@
+"""Event-driven controller separating agent/voice/media execution from the Anu UI."""
+from __future__ import annotations
+
+import ctypes
+import queue
+import sys
+import threading
+from typing import Any
+
+from .providers import FREE_PROVIDERS, make_provider
+from .startup import is_autostart_enabled, set_autostart
+import gc
+
+VOICE_PRESETS = [
+    ("Ana · Cute Girl (US)", "en-US-AnaNeural", "+4Hz", "+8%"),
+    ("Maisie · Cute Girl (UK)", "en-GB-MaisieNeural", "+2Hz", "+8%"),
+    ("Neerja · Expressive (IN)", "en-IN-NeerjaExpressiveNeural", "+10Hz", "+8%"),
+    ("Neerja · Hinglish (IN)", "en-IN-NeerjaNeural", "+12Hz", "+8%"),
+    ("Jenny · Sweet (US)", "en-US-JennyNeural", "+8Hz", "+8%"),
+]
+
+MODEL_CHOICES = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
+WHISPER_CHOICES = ["tiny", "base", "small"]
+LANGUAGE_CHOICES = [("Hinglish (Hindi + English)", "hinglish"), ("English Only", "english")]
+
+
+def _clean_caption_text(text: str) -> str:
+    import re
+    s = re.sub(r"[*_`#]", "", text or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def describe_tool_action(name: str, args: dict[str, Any] | None) -> tuple[str, str]:
+    """Return (short_action_line, caption) for an actual tool call."""
+    a = args or {}
+    if name == "open_app":
+        app = str(a.get("name", "app")).strip()
+        return f"Opening {app}...", f"Opening {app}..."
+    if name == "open_url":
+        url = str(a.get("url", "")).lower()
+        if "youtube" in url:
+            return "Opening YouTube...", "Opening YouTube..."
+        if "spotify" in url:
+            return "Opening Spotify...", "Opening Spotify..."
+        return "Opening browser...", "Opening link in browser..."
+    if name == "see_screen":
+        return "Looking at your screen...", "Capturing screen..."
+    if name == "click_at":
+        return f"Clicking at ({a.get('x', '?')}, {a.get('y', '?')})...", "Clicking button on screen..."
+    if name == "type_text":
+        txt = str(a.get("text", ""))[:24]
+        return f"Typing \"{txt}\"...", f"Typing \"{txt}\"..."
+    if name == "press_key":
+        k = str(a.get("keys", ""))
+        return f"Pressing {k}...", f"Pressing {k}..."
+    if name == "scroll_screen":
+        return "Scrolling screen...", "Scrolling..."
+    if name == "focus_window":
+        w = str(a.get("title", "window"))
+        return f"Switching to {w}...", f"Focusing {w}..."
+    if name == "minimize_window":
+        w = str(a.get("title", "window"))
+        return f"Minimizing {w}...", f"Minimizing {w}..."
+    if name == "maximize_window":
+        w = str(a.get("title", "window"))
+        return f"Maximizing {w}...", f"Maximizing {w}..."
+    if name == "restore_window":
+        w = str(a.get("title", "window"))
+        return f"Restoring {w}...", f"Restoring {w}..."
+    if name == "close_window":
+        w = str(a.get("title", "window"))
+        return f"Closing {w}...", f"Closing {w}..."
+    if name == "list_open_windows":
+        return "Checking open windows...", "Checking open windows..."
+    if name == "browser_action":
+        act = str(a.get("action", "action")).replace("_", " ")
+        return f"Browser · {act}", f"Performing browser {act}..."
+    if name == "search_web":
+        q = str(a.get("query", "")).strip()
+        s = str(a.get("site", "google")).capitalize()
+        return f"Searching {s}...", f"Searching {s} for {q}..."
+    if name == "open_site":
+        site = str(a.get("name", "site")).strip()
+        if "potd" in site.lower():
+            return "Opening POTD...", "Opening today's Problem of the Day in Brave..."
+        return f"Opening {site}...", f"Opening {site} in Brave..."
+    if name == "media_control":
+        act = str(a.get("action", "media")).replace("_", " ")
+        return f"Media · {act}", f"Sending media command: {act}"
+    if name == "run_command":
+        cmd = str(a.get("command", ""))[:28]
+        return f"Running {cmd}...", f"Running command: {cmd}"
+    if name == "add_task":
+        return "Adding task...", "Saving task..."
+    if name == "set_reminder":
+        return "Setting reminder...", "Setting reminder..."
+    if name == "remember_fact":
+        return "Saving memory...", "Remembering that..."
+    if name == "calculate":
+        expr = str(a.get("expression", "")).strip()
+        return f"Calculating {expr}...", f"Calculating {expr}..."
+    return f"Running {name}...", f"Working on {name.replace('_', ' ')}..."
+
+
+def detect_media_window() -> tuple[str, str] | None:
+    """Detect an active Spotify / YouTube / VLC media window title on Windows."""
+    if not sys.platform.startswith("win"):
+        return None
+    user32 = ctypes.windll.user32
+    found: list[tuple[str, str]] = []
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lp):
+        if user32.IsWindowVisible(hwnd):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                t = buf.value.strip()
+                low = t.lower()
+                if " - " in t and ("spotify" in low or "youtube" in low or "vlc" in low):
+                    parts = t.split(" - ")
+                    source = parts[-1].replace("Google Chrome", "YouTube").strip()[:26]
+                    title = parts[0].strip()[:26]
+                    if title and title.lower() not in ("spotify", "youtube"):
+                        found.append((title, source or "Playing"))
+                elif low.startswith("spotify") and "free" not in low:
+                    pass
+        return True
+
+    try:
+        user32.EnumWindows(EnumProc(_cb), 0)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
+def send_media_key(action: str) -> None:
+    if not sys.platform.startswith("win"):
+        return
+    vk_map = {
+        "play_pause": 0xB3,
+        "next": 0xB0,
+        "previous": 0xB1,
+        "mute": 0xAD,
+        "volume_up": 0xAF,
+        "volume_down": 0xAE,
+    }
+    vk = vk_map.get(action)
+    if vk:
+        user32 = ctypes.windll.user32
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, 2, 0)
+
+
+class AgentController:
+    """Owns all background execution and emits UI events onto `events` queue."""
+
+    def __init__(self, settings=None):
+        self.settings = settings
+        self.events: queue.Queue = queue.Queue()
+
+        self.agent = None
+        self.mem = None
+        self.gate = None
+        self.ctx = None
+        self.sched = None
+        self.speaker = None
+        self.listener = None
+        self._listener_lock = threading.Lock()
+
+        self.busy = False
+        self.hands_free = False
+        self.listening_once = False
+        self.wake_word_enabled = True
+        self.music_playing = False
+        self.voice_out = True
+        self.barge_in = False
+        self.auto_approve = True
+        self.language = "hinglish"
+        self.whisper_model = "base"
+        self.tts_voice = "en-US-AnaNeural"
+        self.mic_device: int | None = None
+        self.opacity = 0.94
+        self.always_on_top = True
+        self.position = "top"
+        self.accent_theme = "blue"
+        self.active_provider = "gemini"
+        self.auto_fallback = True
+        self.autostart = is_autostart_enabled()
+        self.last_prompt = ""
+        self._gemini_client = None
+
+        self._closing = False
+        self._cancel_ev = threading.Event()
+        self._hf_stop = threading.Event()
+        self._wake_stop = threading.Event()
+        self._mic_lock = threading.Lock()
+        self._pending_prompts: list[tuple[str, threading.Event | None]] = []
+        self._pending_gate: tuple[threading.Event, dict] | None = None
+        self._turn_seq = 0
+
+    def start(self) -> None:
+        threading.Thread(target=self._warmup, daemon=True, name="anu-warmup").start()
+
+    def _emit(self, kind: str, *payload) -> None:
+        self.events.put((kind, *payload))
+
+    # ------------------------------------------------------------------ Background warmup
+    def _warmup(self) -> None:
+        try:
+            from .config import settings as default_settings
+            from .memory import Memory
+            from .permissions import Gate
+            from .context import Context
+            from .scheduler import ReminderScheduler
+            from .agent import Agent
+            from .voice import Speaker
+
+            if self.settings is None:
+                self.settings = default_settings
+            mem = Memory(self.settings.db_path)
+            self._seed_projects(mem)
+            self.mem = mem
+
+            # Load persisted preferences
+            self.auto_approve = (mem.get_meta("approvals") or self.settings.approvals) == "off"
+            self.language = (mem.get_meta("language") or getattr(self.settings, "language", "hinglish")).lower()
+            if self.language not in ("english", "hinglish"):
+                self.language = "hinglish"
+            self.settings.language = self.language
+            self.whisper_model = mem.get_meta("whisper_model") or self.settings.whisper_model
+            if self.whisper_model not in WHISPER_CHOICES:
+                self.whisper_model = "base"
+            self.tts_voice = mem.get_meta("tts_voice") or self.settings.tts_voice
+            self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
+            self.voice_out = (mem.get_meta("voice_out") != "0")
+            self.wake_word_enabled = (mem.get_meta("wake_word") != "0")
+            self.hands_free = (mem.get_meta("hands_free") == "1")
+            saved_model = mem.get_meta("gemini_model")
+            if saved_model in MODEL_CHOICES:
+                self.settings.gemini_model = saved_model
+            elif self.settings.gemini_model not in MODEL_CHOICES:
+                self.settings.gemini_model = MODEL_CHOICES[0]
+            self.always_on_top = (mem.get_meta("always_on_top") != "0")
+            self.auto_fallback = (mem.get_meta("auto_fallback") != "0")
+            saved_prov = (mem.get_meta("provider") or self.settings.provider or "gemini").lower()
+            if saved_prov not in FREE_PROVIDERS or not self.settings.get_api_key(saved_prov):
+                saved_prov = next((p for p in FREE_PROVIDERS if self.settings.get_api_key(p)), "gemini")
+            self.active_provider = saved_prov
+            self.settings.provider = saved_prov
+            self.position = mem.get_meta("position") or "top"
+            self.accent_theme = mem.get_meta("accent_theme") or "blue"
+            op = mem.get_meta("opacity")
+            if op:
+                try:
+                    self.opacity = max(0.75, min(1.0, float(op)))
+                except ValueError:
+                    pass
+            md = mem.get_meta("mic_device")
+            if md and md.isdigit():
+                self.mic_device = int(md)
+
+            self.gate = Gate(ask=self._gate_ask, auto_approve=self.auto_approve)
+            self.ctx = Context(
+                memory=mem,
+                gate=self.gate,
+                settings=self.settings,
+                notify=lambda m: self._emit("reminder", m),
+            )
+            self._emit("prefs")
+
+            try:
+                pitch, rate = self.settings.tts_pitch, self.settings.tts_rate
+                for _, vid, p, r in VOICE_PRESETS:
+                    if vid == self.tts_voice:
+                        pitch, rate = p, r
+                        break
+                self.speaker = Speaker(
+                    self.tts_voice,
+                    pitch=pitch,
+                    rate=rate,
+                    on_chunk=lambda txt, dur: self._emit("speak_chunk", txt, dur),
+                )
+            except Exception:
+                self.speaker = None
+
+            if self.settings.gemini_api_key:
+                try:
+                    from google import genai
+                    self._gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
+                except Exception:
+                    self._gemini_client = None
+
+            self.agent = Agent(self.ctx, provider=make_provider(self.settings, self.active_provider))
+            self.sched = ReminderScheduler(mem, lambda m: self._emit("reminder", m))
+            self.sched.start()
+
+            self._emit("ready")
+
+            if self._pending_prompts:
+                pending = list(self._pending_prompts)
+                self._pending_prompts.clear()
+                for text, ev in pending:
+                    self.submit_prompt(text, ev)
+        except Exception as e:
+            self._emit("init_error", str(e))
+            return
+
+        # Native Gemini audio is ready immediately; start Hands-Free or "Hey Anu" wake listener.
+        self._emit("mic_ready", "gemini-live-audio")
+        gc.collect()
+        if self.hands_free:
+            self._hf_stop.clear()
+            threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
+        elif self.wake_word_enabled:
+            self._start_wake_listener()
+
+    def _seed_projects(self, mem) -> None:
+        if mem.get_meta("seeded"):
+            return
+        import yaml
+        p = self.settings.config_dir / "seed_projects.yaml"
+        if p.exists():
+            for item in yaml.safe_load(p.read_text(encoding="utf-8")) or []:
+                mem.upsert_project(item["name"], item.get("kind"), item.get("status"), item.get("notes"))
+        mem.set_meta("seeded", "1")
+
+    def _gate_ask(self, description: str, allow_always: bool) -> str:
+        ev = threading.Event()
+        holder = {"ans": "n"}
+        self._pending_gate = (ev, holder)
+        self._emit("gate_ask", description, allow_always)
+        ev.wait()
+        self._pending_gate = None
+        return holder["ans"]
+
+    def answer_gate(self, ans: str) -> None:
+        if self._pending_gate:
+            ev, holder = self._pending_gate
+            holder["ans"] = ans
+            ev.set()
+
+    # ------------------------------------------------------------------ Voice & Mic
+    def ensure_listener(self, silent: bool = False) -> bool:
+        with self._listener_lock:
+            if self.listener is not None and getattr(self.listener, "model_size", None) == self.whisper_model:
+                return True
+            if not silent:
+                self._emit("caption", f"Loading {self.whisper_model} speech model...")
+            try:
+                from .voice import Listener
+                self.listener = Listener(self.whisper_model)
+                self._emit("mic_ready", self.whisper_model)
+                return True
+            except Exception as e:
+                if not silent:
+                    self._emit("error", f"Mic unavailable: {e}")
+                return False
+
+    def speak(self, text: str) -> None:
+        if self.voice_out and self.speaker and text.strip():
+            self.speaker.say(text)
+
+    def listen_caption(self) -> str:
+        return "Bolo, main sun raha hoon..." if self.language == "hinglish" else "Listening... speak now"
+
+    def listen_once(self) -> None:
+        if self.hands_free:
+            # Keep Hands-Free alive! Just interrupt current speech so mic listens immediately.
+            if self.speaker:
+                self.speaker.interrupt()
+            self._cancel_ev.set()
+            self.busy = False
+            self._emit("state", "listening", self.listen_caption())
+            return
+        if self.busy:
+            self.cancel()
+            return
+        if self.listening_once:
+            self._hf_stop.set()
+            self.listening_once = False
+            self._emit("state", "idle", "")
+            return
+        self.listening_once = True
+        self._hf_stop.clear()
+        if self.speaker:
+            self.speaker.interrupt()
+        self._emit("state", "listening", self.listen_caption())
+        threading.Thread(target=self._single_listen_worker, daemon=True, name="anu-listen").start()
+
+    def _single_listen_worker(self) -> None:
+        from .voice import audio_to_wav_bytes, play_chime, record_utterance
+        play_chime("start")
+        try:
+            with self._mic_lock:
+                audio = record_utterance(
+                    wait_start=6.5,
+                    silence=0.45,
+                    stop_ev=self._hf_stop,
+                    on_level=lambda r: self._emit("level", r),
+                    device=self.mic_device,
+                )
+            if self._hf_stop.is_set() or self._closing:
+                return
+            if audio is None:
+                self._emit("state", "idle", "")
+                return
+            wav_bytes = audio_to_wav_bytes(audio)
+            self.submit_audio(wav_bytes)
+        except Exception as e:
+            self._emit("error", f"Mic error: {e}")
+        finally:
+            self.listening_once = False
+
+    def toggle_hands_free(self, force: bool | None = None) -> None:
+        target = (not self.hands_free) if force is None else force
+        if target == self.hands_free:
+            return
+        self.hands_free = target
+        if self.mem:
+            self.mem.set_meta("hands_free", "1" if self.hands_free else "0")
+        self._emit("prefs")
+        if not self.hands_free:
+            self._hf_stop.set()
+            if self.speaker:
+                self.speaker.interrupt()
+            if not self.busy:
+                self._emit("state", "idle", "")
+            if self.wake_word_enabled and not self._closing:
+                self._start_wake_listener()
+            return
+        # Stop wake listener cleanly so it never fights Hands-Free for the microphone
+        self._wake_stop.set()
+        self._hf_stop.clear()
+        threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
+
+    def _hands_free_worker(self) -> None:
+        from .voice import audio_to_wav_bytes, play_chime, record_utterance
+
+        if self.speaker:
+            self.speaker.wait()
+        play_chime("start")
+
+        shown_listening = False
+        err_streak = 0
+        while self.hands_free and not self._hf_stop.is_set() and not self._closing:
+            if self.busy or (self.speaker and self.speaker.is_speaking()):
+                shown_listening = False
+                self._hf_stop.wait(0.10)
+                continue
+            if not shown_listening:
+                self._emit("state", "listening", self.listen_caption())
+                shown_listening = True
+            try:
+                with self._mic_lock:
+                    audio = record_utterance(
+                        wait_start=4.5,
+                        silence=0.45,
+                        stop_ev=self._hf_stop,
+                        on_level=lambda r: self._emit("level", r),
+                        device=self.mic_device,
+                    )
+                err_streak = 0
+            except Exception as e:
+                # Never kill Hands-Free on a transient Windows PortAudio/driver hiccup — retry cleanly.
+                err_streak += 1
+                shown_listening = False
+                if err_streak >= 3:
+                    self._emit("caption", f"Mic busy, retrying... ({str(e)[:40]})")
+                self._hf_stop.wait(0.6)
+                continue
+            if not self.hands_free or self._hf_stop.is_set() or self._closing:
+                break
+            if audio is None:
+                continue  # stay in LISTENING cleanly without resetting or turning off
+
+            shown_listening = False
+            wav_bytes = audio_to_wav_bytes(audio)
+            done_ev = threading.Event()
+            self.submit_audio(wav_bytes, done_ev)
+            done_ev.wait()
+            if self.speaker:
+                self.speaker.wait()
+            self._hf_stop.wait(0.15)
+
+    def test_mic(self) -> None:
+        def _run():
+            from .voice import audio_to_wav_bytes, record_utterance
+            self._emit("mic_test", "Speak now (3s)...")
+            try:
+                audio = record_utterance(
+                    wait_start=4.0,
+                    silence=0.65,
+                    max_seconds=5.0,
+                    on_level=lambda r: self._emit("level", r),
+                    device=self.mic_device,
+                )
+                if audio is None:
+                    self._emit("mic_test", "No speech detected (check mic volume/mute).")
+                    return
+                wav_bytes = audio_to_wav_bytes(audio)
+                if self.agent and hasattr(self.agent.provider, "client"):
+                    from google.genai import types
+                    r = self.agent.provider.client.models.generate_content(
+                        model=self.agent.provider.model,
+                        contents=[types.Content(role="user", parts=[
+                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                            types.Part(text="Transcribe what was said in one short line."),
+                        ])],
+                    )
+                    self._emit("mic_test", f"Heard: {(r.text or '').strip()!r}")
+                else:
+                    self._emit("mic_test", f"Mic OK! Captured {len(wav_bytes)} bytes.")
+            except Exception as e:
+                self._emit("mic_test", f"Mic error: {e}")
+        threading.Thread(target=_run, daemon=True, name="anu-mictest").start()
+
+    # ------------------------------------------------------------------ Agent Execution
+    def submit_audio(self, wav_bytes: bytes, done_ev: threading.Event | None = None) -> None:
+        if self.agent is None:
+            self._emit("state", "understanding", "Starting Anu...")
+            if done_ev:
+                done_ev.set()
+            return
+        if self.speaker:
+            self.speaker.interrupt()
+        self._cancel_ev.clear()
+        self._turn_seq += 1
+        seq = self._turn_seq
+        self.busy = True
+        self._emit("state", "understanding", "Understanding your voice...")
+        threading.Thread(target=self._run_agent_audio, args=(seq, wav_bytes, done_ev), daemon=True, name="anu-voice-chat").start()
+
+    # ------------------------------------------------------------------ "Hey Anu" Wake Word
+    def _start_wake_listener(self) -> None:
+        self._wake_stop.clear()
+        threading.Thread(target=self._wake_worker, daemon=True, name="anu-wake").start()
+
+    def _wake_worker(self) -> None:
+        from google.genai import types
+        from .voice import audio_to_wav_bytes, play_chime, record_utterance
+
+        wake_list = [w for w in (getattr(self.settings, "wake_words", None) or []) if len(w.split()) >= 2]
+        if not wake_list:
+            wake_list = ["hey anu", "hi anu", "oye anu", "abee anu", "sun anu"]
+        wake_phrases = ", ".join(repr(w) for w in wake_list)
+        prompt = (
+            "You are a wake-word detector for an assistant named 'Anu'. "
+            f"Valid wake phrases include: {wake_phrases} (including elongated forms like 'hii anu', 'heyy anu', 'hi anu'). "
+            "IGNORE songs, music, YouTube videos, TV, coughing, background chatter, or words that merely sound similar (like 'a new', 'and you', 'menu', 'I know'). "
+            "If the speaker is NOT clearly and intentionally calling Anu directly, reply EXACTLY: IGNORE. "
+            "If they clearly called a wake phrase with NO task/command after it, reply EXACTLY: WAKE. "
+            "If they clearly called a wake phrase AND gave a complete command right after it, reply EXACTLY: CMD: <command>. "
+            "When in doubt, reply IGNORE."
+        )
+        while self.wake_word_enabled and not self._wake_stop.is_set() and not self._closing:
+            speaking = bool(self.speaker and self.speaker.is_speaking())
+            if self.busy or self.hands_free or self.listening_once or speaking or self.agent is None:
+                self._wake_stop.wait(0.20)
+                continue
+            try:
+                if not self._mic_lock.acquire(blocking=False):
+                    self._wake_stop.wait(0.25)
+                    continue
+                try:
+                    audio = record_utterance(
+                        wait_start=3.5,
+                        silence=0.45,
+                        max_seconds=4.5,
+                        threshold=None,  # adaptive mic threshold so normal-volume "hii anu" wakes reliably
+                        stop_ev=self._wake_stop,
+                        device=self.mic_device,
+                    )
+                finally:
+                    self._mic_lock.release()
+            except Exception:
+                self._wake_stop.wait(0.8)
+                continue
+            if self._wake_stop.is_set() or self._closing or self.busy or self.hands_free or self.listening_once:
+                continue
+            if audio is None or len(audio) < 6400:  # ignore <0.4s clicks/blips
+                continue
+            try:
+                wav = audio_to_wav_bytes(audio)
+                gc_client = self._gemini_client or getattr(self.agent.provider, "client", None)
+                if gc_client is None:
+                    self._wake_stop.wait(1.0)
+                    continue
+                r = gc_client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=[types.Content(role="user", parts=[
+                        types.Part.from_bytes(data=wav, mime_type="audio/wav"),
+                        types.Part(text=prompt),
+                    ])],
+                    config=types.GenerateContentConfig(max_output_tokens=20),
+                )
+                ans = (r.text or "").strip()
+                up = ans.upper()
+                if self._wake_stop.is_set() or self._closing or self.busy or self.hands_free or self.listening_once:
+                    continue
+                if up.startswith("WAKE"):
+                    play_chime("start")
+                    self._emit("state", "listening", self.listen_caption())
+                    self.listen_once()
+                elif up.startswith("CMD:"):
+                    cmd = ans[4:].strip()
+                    if len(cmd) >= 4:
+                        play_chime("start")
+                        self._emit("state", "listening", f"Heard: {cmd}")
+                        self._wake_stop.wait(0.18)
+                        self.submit_prompt(cmd)
+            except Exception:
+                self._wake_stop.wait(0.8)
+
+    def _run_agent_audio(self, seq: int, wav_bytes: bytes, done_ev: threading.Event | None) -> None:
+        from .voice import BargeIn, SentenceChunker
+
+        chunker = SentenceChunker(self.speak) if (self.voice_out and self.speaker) else None
+        barge = BargeIn(self.speaker) if (self.voice_out and self.speaker and self.barge_in) else None
+        if barge:
+            barge.start()
+        used_media = False
+        live_buf = ""
+        try:
+            def on_delta(d: str) -> None:
+                nonlocal live_buf
+                if seq != self._turn_seq or self._cancel_ev.is_set():
+                    return
+                if "NO_SPEECH" in d:
+                    return
+                live_buf += d
+                clean = _clean_caption_text(live_buf)
+                if clean:
+                    self._emit("live_caption", clean)
+                if chunker:
+                    chunker.feed(d)
+
+            def on_tool(name: str, args: dict) -> None:
+                nonlocal used_media
+                if seq != self._turn_seq or self._cancel_ev.is_set():
+                    return
+                if name == "media_control":
+                    used_media = True
+                action, caption = describe_tool_action(name, args)
+                self._emit("working", action, caption)
+
+            reply = self.agent.chat_audio(wav_bytes, mime_type="audio/wav", on_text=on_delta, on_tool=on_tool)
+            if seq != self._turn_seq or self._cancel_ev.is_set():
+                return
+            if not reply or reply.strip() == "NO_SPEECH":
+                if not self.hands_free:
+                    self._emit("state", "idle", "")
+                return
+            if chunker:
+                chunker.flush()
+            full_clean = _clean_caption_text(reply)
+            if used_media:
+                info = detect_media_window() or ("Playing Media", "Media Control")
+                self.music_playing = True
+                self._emit("music", info[0], info[1], True)
+            else:
+                self._emit("completed", full_clean or "Your request is completed.")
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if self.auto_fallback and code in (429, 500, 502, 503, 404) and seq == self._turn_seq and not self._cancel_ev.is_set():
+                nxt = self._next_configured_provider()
+                if nxt:
+                    self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
+                    self.switch_provider(nxt)
+                    self._run_agent(seq, text, done_ev)
+                    return
+            if seq == self._turn_seq and not self._cancel_ev.is_set():
+                msg = f"{type(e).__name__}: {str(e)[:140]}"
+                self._emit("error", msg)
+        finally:
+            if barge:
+                barge.stop()
+            if seq == self._turn_seq:
+                self.busy = False
+                gc.collect()
+            if done_ev:
+                done_ev.set()
+    def submit_prompt(self, text: str, done_ev: threading.Event | None = None) -> None:
+        text = text.strip()
+        if not text:
+            if done_ev:
+                done_ev.set()
+            return
+        self.last_prompt = text
+        if self.agent is None:
+            self._pending_prompts.append((text, done_ev))
+            self._emit("state", "understanding", "Starting Anu...")
+            return
+
+        if self.speaker:
+            self.speaker.interrupt()
+        self._cancel_ev.clear()
+        self._turn_seq += 1
+        seq = self._turn_seq
+        self.busy = True
+        self._emit("state", "understanding", "Understanding your request...")
+        threading.Thread(target=self._run_agent, args=(seq, text, done_ev), daemon=True, name="anu-chat").start()
+
+    def retry_last(self) -> None:
+        if self.last_prompt and not self.busy:
+            self.submit_prompt(self.last_prompt)
+
+    def cancel(self) -> None:
+        self._cancel_ev.set()
+        self.listening_once = False
+        if not self.hands_free:
+            self._hf_stop.set()
+        if self._pending_gate:
+            self.answer_gate("n")
+        if self.speaker:
+            self.speaker.interrupt()
+        self.busy = False
+        self._turn_seq += 1
+        self._emit("state", "listening" if self.hands_free else "idle",
+                   self.listen_caption() if self.hands_free else "")
+
+    def _run_agent(self, seq: int, text: str, done_ev: threading.Event | None) -> None:
+        from .voice import BargeIn, SentenceChunker
+
+        chunker = SentenceChunker(self.speak) if (self.voice_out and self.speaker) else None
+        barge = BargeIn(self.speaker) if (self.voice_out and self.speaker and self.barge_in) else None
+        if barge:
+            barge.start()
+        used_media = False
+        live_buf = ""
+        try:
+            def on_delta(d: str) -> None:
+                nonlocal live_buf
+                if seq != self._turn_seq or self._cancel_ev.is_set():
+                    return
+                live_buf += d
+                clean = _clean_caption_text(live_buf)
+                if clean:
+                    self._emit("live_caption", clean)
+                if chunker:
+                    chunker.feed(d)
+
+            def on_tool(name: str, args: dict) -> None:
+                nonlocal used_media
+                if seq != self._turn_seq or self._cancel_ev.is_set():
+                    return
+                if name == "media_control":
+                    used_media = True
+                action, caption = describe_tool_action(name, args)
+                self._emit("working", action, caption)
+
+            reply = self.agent.chat(text, on_text=on_delta, on_tool=on_tool)
+            if seq != self._turn_seq or self._cancel_ev.is_set():
+                return
+            if chunker:
+                chunker.flush()
+            full_clean = _clean_caption_text(reply)
+            if used_media:
+                info = detect_media_window() or ("Playing Media", "Media Control")
+                self.music_playing = True
+                self._emit("music", info[0], info[1], True)
+            else:
+                self._emit("completed", full_clean or "Your request is completed.")
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if self.auto_fallback and code in (429, 500, 502, 503, 404) and seq == self._turn_seq and not self._cancel_ev.is_set():
+                nxt = self._next_configured_provider()
+                if nxt:
+                    self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
+                    self.switch_provider(nxt)
+                    self._run_agent(seq, text, done_ev)
+                    return
+            if seq == self._turn_seq and not self._cancel_ev.is_set():
+                msg = f"{type(e).__name__}: {str(e)[:140]}"
+                self._emit("error", msg)
+        finally:
+            if barge:
+                barge.stop()
+            if seq == self._turn_seq:
+                self.busy = False
+                gc.collect()
+            if done_ev:
+                done_ev.set()
+
+    # ------------------------------------------------------------------ Media Controls
+    def media_action(self, action: str) -> None:
+        send_media_key(action)
+        if action == "play_pause":
+            self.music_playing = not self.music_playing
+        info = detect_media_window() or ("Media Playback", "Desktop Audio")
+        self._emit("music", info[0], info[1], self.music_playing)
+
+    def open_music_mode(self) -> None:
+        info = detect_media_window() or ("Lo-Fi Vibes", "Media Ready")
+        self._emit("music", info[0], info[1], self.music_playing)
+
+    # ------------------------------------------------------------------ Preferences
+    def set_pref(self, key: str, value: Any) -> None:
+        if key == "auto_approve":
+            self.auto_approve = bool(value)
+            if self.gate:
+                self.gate.auto_approve = self.auto_approve
+            if self.mem:
+                self.mem.set_meta("approvals", "off" if self.auto_approve else "ask")
+            if self.auto_approve and self._pending_gate:
+                self.answer_gate("y")
+        elif key == "language":
+            val = "english" if str(value).lower() == "english" else "hinglish"
+            self.language = val
+            if self.settings:
+                self.settings.language = val
+            if self.mem:
+                self.mem.set_meta("language", val)
+        elif key == "tts_voice":
+            self.tts_voice = str(value)
+            if self.speaker:
+                self.speaker.interrupt()
+                self.speaker.voice = self.tts_voice
+                for _, vid, p, r in VOICE_PRESETS:
+                    if vid == self.tts_voice:
+                        self.speaker.pitch, self.speaker.rate = p, r
+                        break
+            if self.mem:
+                self.mem.set_meta("tts_voice", self.tts_voice)
+        elif key == "whisper_model":
+            self.whisper_model = str(value)
+            if self.mem:
+                self.mem.set_meta("whisper_model", self.whisper_model)
+            threading.Thread(target=self.ensure_listener, daemon=True).start()
+        elif key == "mic_device":
+            self.mic_device = value if isinstance(value, int) else None
+            if self.mem:
+                self.mem.set_meta("mic_device", "" if self.mic_device is None else str(self.mic_device))
+        elif key == "voice_out":
+            self.voice_out = bool(value)
+            if not self.voice_out and self.speaker:
+                self.speaker.interrupt()
+            if self.mem:
+                self.mem.set_meta("voice_out", "1" if self.voice_out else "0")
+        elif key == "barge_in":
+            self.barge_in = bool(value)
+            if self.mem:
+                self.mem.set_meta("barge_in", "1" if self.barge_in else "0")
+        elif key == "always_on_top":
+            self.always_on_top = bool(value)
+            if self.mem:
+                self.mem.set_meta("always_on_top", "1" if self.always_on_top else "0")
+        elif key == "opacity":
+            self.opacity = max(0.75, min(1.0, float(value)))
+            if self.mem:
+                self.mem.set_meta("opacity", f"{self.opacity:.2f}")
+        elif key == "position":
+            self.position = "bottom" if value == "bottom" else "top"
+            if self.mem:
+                self.mem.set_meta("position", self.position)
+        elif key == "accent_theme":
+            self.accent_theme = str(value)
+            if self.mem:
+                self.mem.set_meta("accent_theme", self.accent_theme)
+        elif key == "autostart":
+            self.autostart = set_autostart(bool(value))
+        elif key == "wake_word":
+            self.wake_word_enabled = bool(value)
+            if self.mem:
+                self.mem.set_meta("wake_word", "1" if self.wake_word_enabled else "0")
+            if self.wake_word_enabled:
+                self._start_wake_listener()
+            else:
+                self._wake_stop.set()
+        elif key == "gemini_model":
+            m = str(value)
+            if m not in MODEL_CHOICES:
+                m = MODEL_CHOICES[0]
+            if self.agent and getattr(self.agent.provider, "name", "") == "gemini":
+                self.agent.provider.model = m
+            if self.settings:
+                self.settings.set_model("gemini", m, persist=True)
+            if self.mem:
+                self.mem.set_meta("gemini_model", m)
+        elif key == "auto_fallback":
+            self.auto_fallback = bool(value)
+            if self.mem:
+                self.mem.set_meta("auto_fallback", "1" if self.auto_fallback else "0")
+        self._emit("prefs")
+
+    def _next_configured_provider(self) -> str | None:
+        order = [p for p in FREE_PROVIDERS if p != self.active_provider and self.settings and self.settings.get_api_key(p)]
+        return order[0] if order else None
+
+    def save_provider_key(self, provider: str, api_key: str, base_url: str = "", model: str = "") -> str:
+        p = provider.lower().strip()
+        if not self.settings or p not in FREE_PROVIDERS:
+            return "Unknown provider"
+        if api_key.strip():
+            self.settings.set_api_key(p, api_key.strip(), persist=True)
+        if p == "custom" and base_url.strip():
+            self.settings.custom_base_url = base_url.strip()
+            from .config import save_env_value
+            save_env_value("CUSTOM_BASE_URL", base_url.strip())
+        if model.strip():
+            self.settings.set_model(p, model.strip(), persist=True)
+        if p == "gemini" and api_key.strip():
+            try:
+                from google import genai
+                self._gemini_client = genai.Client(api_key=api_key.strip())
+            except Exception:
+                pass
+        self._emit("prefs")
+        return f"Saved {FREE_PROVIDERS[p]['label']} key!"
+
+    def switch_provider(self, provider: str, model: str | None = None) -> tuple[bool, str]:
+        p = provider.lower().strip()
+        if not self.settings or p not in FREE_PROVIDERS:
+            return False, f"Unknown provider '{provider}'"
+        try:
+            new_model = model or self.settings.get_model(p) or FREE_PROVIDERS[p]["default_model"]
+            prov = make_provider(self.settings, p, model_override=new_model)
+            self.active_provider = p
+            self.settings.provider = p
+            self.settings.set_model(p, new_model, persist=True)
+            if self.mem:
+                self.mem.set_meta("provider", p)
+            if self.agent:
+                self.agent.provider = prov
+            self._emit("prefs")
+            return True, f"Switched to {FREE_PROVIDERS[p]['label']} ({new_model})"
+        except Exception as e:
+            return False, str(e)
+
+    def shutdown(self) -> None:
+        self._closing = True
+        self._cancel_ev.set()
+        self._hf_stop.set()
+        self._wake_stop.set()
+        self.hands_free = False
+        if self._pending_gate:
+            self.answer_gate("n")
+        if self.speaker:
+            self.speaker.interrupt()
+        if self.sched:
+            self.sched.stop()

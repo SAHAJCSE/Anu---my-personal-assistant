@@ -1,0 +1,7 @@
+faster-whisper>=1.0.0     # speech-to-text (offline, free, handles Hinglish)
+sounddevice>=0.4.6        # microphone input
+numpy>=1.26
+edge-tts>=6.1.0           # text-to-speech (free, needs internet)
+pygame>=2.5.0             # audio playback that can be interrupted
+openwakeword>=0.6.0       # optional wake word (ships "hey jarvis")
+pyttsx3>=2.90             # optional offline TTS fallback

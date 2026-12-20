@@ -1,0 +1,8 @@
+# Allow-list of apps SKYDIVE may launch. The model can only pick a NAME from this list.
+vscode:     {windows: code,        mac: "Visual Studio Code", linux: code}
+chrome:     {windows: chrome,      mac: "Google Chrome",      linux: google-chrome}
+terminal:   {windows: wt,          mac: Terminal,             linux: x-terminal-emulator}
+files:      {windows: explorer,    mac: Finder,               linux: xdg-open}
+notepad:    {windows: notepad,     mac: TextEdit,             linux: gedit}
+calculator: {windows: calc,        mac: Calculator,           linux: gnome-calculator}
+spotify:    {windows: spotify,     mac: Spotify,              linux: spotify}

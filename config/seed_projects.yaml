@@ -1,0 +1,7 @@
+# Loaded into SKYDIVE's project tracker on first run only. Edit statuses, or just tell SKYDIVE.
+- {name: AIToolHub,   kind: project, status: building, notes: "AI tools directory + daily Resend newsletter (React/Vite, Supabase, Vercel)"}
+- {name: FinTrack AI, kind: project, status: building, notes: "AI personal finance coach (React/Vite dashboard)"}
+- {name: MuseumVault, kind: project, status: active,   notes: "DBMS project: Museum Collection & Artifact Conservation System"}
+- {name: Panel AI,    kind: project, status: active,   notes: "Real-time AI interview platform; Technical Interviewer prototype"}
+- {name: InvoicePilot, kind: project, status: active,  notes: "AI invoicing agent for the PayPal AI hackathon"}
+- {name: Portfolio,   kind: project, status: active,   notes: "Personal portfolio website"}

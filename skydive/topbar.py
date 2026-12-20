@@ -1,0 +1,1160 @@
+"""Anu — Minimal, futuristic, glassmorphism floating Windows desktop AI assistant UI.
+
+All agent/memory/voice/media execution lives in skydive.controller.AgentController.
+This module renders the floating pill, detached caption pill, and hidden Settings window.
+"""
+from __future__ import annotations
+
+import ctypes
+import queue
+import sys
+import tkinter as tk
+from tkinter import ttk
+
+from .controller import (
+    LANGUAGE_CHOICES,
+    MODEL_CHOICES,
+    VOICE_PRESETS,
+    WHISPER_CHOICES,
+    AgentController,
+)
+from .providers import FREE_PROVIDERS
+from .tools.desktop import open_url_in_browser
+from .ui_widgets import (
+    OrbCanvas,
+    SpinnerCanvas,
+    ToggleSwitch,
+    WaveformCanvas,
+    apply_smooth_window,
+    draw_anu_logo,
+    draw_round_rect,
+    force_hwnd_topmost,
+)
+
+# Transparent chroma key for true rounded glass corners on Windows
+CHROMA = "#010203"
+
+# Theme palettes (crisp white surface + dark blue ink)
+THEMES = {
+    "blue": {"accent": "#1d4ed8", "glow": "#8cb1e8", "dot_alt": "#2563eb"},
+    "purple": {"accent": "#4f46e5", "glow": "#a5b4fc", "dot_alt": "#6366f1"},
+    "pink": {"accent": "#be185d", "glow": "#f3a8c8", "dot_alt": "#db2777"},
+}
+
+PILL_BG = "#f8fbff"
+PILL_INNER = "#eaf1fb"
+PILL_LINE = "#c4d6ef"
+CAPTION_BG = "#f8fbff"
+SET_BG = "#f8fbff"
+SET_SIDE = "#eff5fd"
+SET_CARD = "#ebf2fc"
+SET_ACTIVE = "#d9e8fb"
+TEXT = "#0b224a"
+SUB = "#2c4c7e"
+MUTED = "#5e7ca8"
+GREEN = "#16a34a"
+RED = "#dc2626"
+PLACEHOLDER = "Ask Anu anything..."
+
+
+def _dpi_aware() -> None:
+    if sys.platform.startswith("win"):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+class AnuFloatingUI:
+    def __init__(self, settings=None):
+        _dpi_aware()
+        self.ctrl = AgentController(settings=settings)
+        self.state = "idle"
+        self._caption_text = ""
+        self._caption_dot = ""
+        self._done_timer: str | None = None
+        self._anim_timer: str | None = None
+        self._drag_offset = (0, 0)
+        self._has_placeholder = True
+        self._settings_win: tk.Toplevel | None = None
+        self._settings_tab = "general"
+        self._mic_choices: list[tuple[int | None, str]] = [(None, "Default Microphone")]
+        self._gate_active = False
+        self._last_cap_draw = 0.0
+        self._hl_timer: str | None = None
+        self._hl_words: list[tuple[int, int]] = []
+        self._hl_idx = 0
+        self._hl_step_ms = 280
+        self._full_reply_text = ""
+
+        # Palette tokens
+        self.accent = THEMES["blue"]["accent"]
+        self.glow = THEMES["blue"]["glow"]
+
+        # Main floating pill window
+        self.root = tk.Tk()
+        self.root.title("Anu")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg=CHROMA)
+        try:
+            self.root.wm_attributes("-transparentcolor", CHROMA)
+        except Exception:
+            pass
+        try:
+            self.root.attributes("-alpha", self.ctrl.opacity)
+        except Exception:
+            pass
+
+        self.pill_w, self.pill_h = 468, 60
+        sw = self.root.winfo_screenwidth()
+        x = max(8, (sw - self.pill_w) // 2)
+        self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+18")
+
+        self._build_pill()
+        self._build_caption_window()
+        self._bind_hotkeys()
+
+        # Paint immediately before background controller warmup
+        self.root.update()
+        self._render_state("idle")
+        self.ctrl.start()
+
+        self.root.after(30, self._drain_events)
+        self.root.after(80, self._animate)
+        self.root.after(1200, self._keep_on_top)
+        self.root.after(120000, self._periodic_trim)
+
+    # ------------------------------------------------------------------ Pill construction
+    def _build_pill(self) -> None:
+        self.pill_canvas = tk.Canvas(
+            self.root, width=self.pill_w, height=self.pill_h,
+            bg=CHROMA, highlightthickness=0, bd=0
+        )
+        self.pill_canvas.pack(fill="both", expand=True)
+        self._draw_pill_bg()
+
+        # Left header: Anu logo + online status dot + subtle divider (persistent across states)
+        self.logo_cv = tk.Canvas(
+            self.pill_canvas, width=32, height=32, bg=PILL_BG, highlightthickness=0, cursor="hand2"
+        )
+        draw_anu_logo(self.logo_cv, 16, 16, s=11, fg=TEXT)
+        self.pill_canvas.create_window(34, 30, window=self.logo_cv)
+
+        self.status_dot_cv = tk.Canvas(self.pill_canvas, width=10, height=10, bg=PILL_BG, highlightthickness=0)
+        self.status_dot_id = self.status_dot_cv.create_oval(1, 1, 9, 9, fill=GREEN, outline="")
+        self.pill_canvas.create_window(60, 30, window=self.status_dot_cv)
+
+        self.pill_canvas.create_line(75, 16, 75, 44, fill=PILL_LINE, width=1)
+
+        # Logo double-click -> open Settings; single-drag -> move pill
+        for w in (self.logo_cv, self.status_dot_cv, self.pill_canvas):
+            w.bind("<ButtonPress-1>", self._start_drag)
+            w.bind("<B1-Motion>", self._on_drag)
+        self.logo_cv.bind("<Double-Button-1>", lambda _e: self.toggle_settings())
+
+        # Dynamic state container inside the pill (right of divider)
+        self.body = tk.Frame(self.pill_canvas, bg=PILL_BG, width=374, height=44)
+        self.body.pack_propagate(False)
+        self.pill_canvas.create_window(268, 30, window=self.body, width=374, height=44)
+
+        self._build_state_frames()
+
+    def _draw_pill_bg(self) -> None:
+        self.pill_canvas.delete("pill_bg")
+        # Crisp true-arc rounded pill border (no dark chroma halo)
+        draw_round_rect(self.pill_canvas, 1, 1, self.pill_w - 1, self.pill_h - 1, r=29,
+                        fill=PILL_BG, outline=self.glow, width=2, tags="pill_bg")
+        draw_round_rect(self.pill_canvas, 4, 3, self.pill_w - 4, self.pill_h - 3, r=26,
+                        fill="", outline="#dce8f8", width=1, tags="pill_bg")
+        self.pill_canvas.tag_lower("pill_bg")
+
+    def _build_state_frames(self) -> None:
+        self.state_frames: dict[str, tk.Frame] = {}
+
+        # ---- 1. IDLE: ONLY mic button, compact text input, send button
+        f_idle = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["idle"] = f_idle
+
+        mic_btn = self._circle_btn(f_idle, kind="mic", cmd=self._on_mic_click, bg=PILL_INNER)
+        mic_btn.pack(side="left", padx=(2, 8))
+
+        inp_cv = tk.Canvas(f_idle, width=278, height=36, bg=PILL_BG, highlightthickness=0)
+        draw_round_rect(inp_cv, 1, 1, 277, 35, r=17, fill=PILL_INNER, outline=PILL_LINE, width=1)
+        self.entry_var = tk.StringVar(value=PLACEHOLDER)
+        self.entry = tk.Entry(
+            inp_cv, textvariable=self.entry_var, bg=PILL_INNER, fg=MUTED,
+            insertbackground=self.accent, relief="flat", font=("Segoe UI", 10), bd=0
+        )
+        inp_cv.create_window(139, 18, window=self.entry, width=248, height=24)
+        inp_cv.pack(side="left", padx=(0, 8))
+
+        self.entry.bind("<FocusIn>", self._clear_placeholder)
+        self.entry.bind("<FocusOut>", self._restore_placeholder)
+        self.entry.bind("<Return>", lambda _e: self._on_send())
+
+        send_btn = self._circle_btn(f_idle, kind="send", cmd=self._on_send, bg=PILL_INNER)
+        send_btn.pack(side="left")
+
+        # ---- 2. LISTENING: glowing mic + live audio waveform + Esc
+        f_listen = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["listening"] = f_listen
+
+        self.listen_mic = self._circle_btn(f_listen, kind="mic", cmd=self.ctrl.cancel, bg="#dceaff", ring=self.accent)
+        self.listen_mic.pack(side="left", padx=(2, 10))
+
+        self.mic_wave = WaveformCanvas(f_listen, width=246, height=32, bars=28, bg=PILL_BG, color="#163b7a", accent=self.accent)
+        self.mic_wave.pack(side="left", padx=(0, 10))
+
+        self._esc_pill(f_listen, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+
+        # ---- 3. UNDERSTANDING: subtle orb animation + label + Esc
+        f_think = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["understanding"] = f_think
+
+        self.think_orb = OrbCanvas(f_think, size=34, bg=PILL_BG, c1=self.accent, c2="#8b5cf6")
+        self.think_orb.pack(side="left", padx=(6, 12))
+
+        tk.Label(f_think, text="Understanding...", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 10)).pack(side="left")
+        self._esc_pill(f_think, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+
+        # ---- 4. WORKING: spinning circular indicator + action title/detail + Esc
+        f_work = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["working"] = f_work
+
+        self.spinner = SpinnerCanvas(f_work, size=34, bg=PILL_BG, track="#d2e2f7", arc=self.accent)
+        self.spinner.pack(side="left", padx=(6, 12))
+
+        wcol = tk.Frame(f_work, bg=PILL_BG)
+        wcol.pack(side="left", fill="x", expand=True)
+        tk.Label(wcol, text="Working...", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 10), anchor="w").pack(fill="x")
+        self.work_sub = tk.Label(wcol, text="Processing...", fg=SUB, bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
+        self.work_sub.pack(fill="x")
+
+        self._esc_pill(f_work, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+
+        # ---- 5. COMPLETED: green check + Done! + concise summary + close
+        f_done = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["completed"] = f_done
+
+        chk = tk.Canvas(f_done, width=32, height=32, bg=PILL_BG, highlightthickness=0)
+        chk.create_oval(2, 2, 30, 30, fill=GREEN, outline="")
+        chk.create_line(9, 16, 14, 21, 23, 11, fill="#ffffff", width=3, capstyle="round", joinstyle="round")
+        chk.pack(side="left", padx=(6, 12))
+
+        dcol = tk.Frame(f_done, bg=PILL_BG)
+        dcol.pack(side="left", fill="x", expand=True)
+        tk.Label(dcol, text="Done!", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 10), anchor="w").pack(fill="x")
+        self.done_sub = tk.Label(dcol, text="Your request is completed.", fg=SUB, bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
+        self.done_sub.pack(fill="x")
+
+        self._icon_close(f_done, lambda: self._render_state("idle")).pack(side="right", padx=(0, 6))
+
+        # ---- 6. ERROR: red ! + message + Retry + close
+        f_err = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["error"] = f_err
+
+        ecv = tk.Canvas(f_err, width=32, height=32, bg=PILL_BG, highlightthickness=0)
+        ecv.create_oval(2, 2, 30, 30, fill=RED, outline="")
+        ecv.create_line(16, 9, 16, 18, fill="#ffffff", width=3, capstyle="round")
+        ecv.create_oval(14.5, 21, 17.5, 24, fill="#ffffff", outline="")
+        ecv.pack(side="left", padx=(4, 10))
+
+        ecol = tk.Frame(f_err, bg=PILL_BG)
+        ecol.pack(side="left", fill="x", expand=True)
+        tk.Label(ecol, text="Something went wrong", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 9), anchor="w").pack(fill="x")
+        self.err_sub = tk.Label(ecol, text="", fg="#b91c1c", bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
+        self.err_sub.pack(fill="x")
+
+        self._icon_close(f_err, lambda: self._render_state("idle")).pack(side="right", padx=(2, 4))
+        retry_btn = tk.Button(
+            f_err, text="Retry", command=self.ctrl.retry_last,
+            bg=PILL_INNER, fg=TEXT, activebackground=SET_ACTIVE, activeforeground=TEXT,
+            relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=4, cursor="hand2", bd=0
+        )
+        retry_btn.pack(side="right", padx=2)
+
+        # ---- 7. MUSIC: note icon + track/artist + prev/play/next + mute + collapse
+        f_music = tk.Frame(self.body, bg=PILL_BG)
+        self.state_frames["music"] = f_music
+
+        tk.Label(f_music, text="♪", fg=TEXT, bg=PILL_BG, font=("Segoe UI", 16)).pack(side="left", padx=(6, 8))
+        mcol = tk.Frame(f_music, bg=PILL_BG, width=136)
+        mcol.pack(side="left", fill="y", pady=5)
+        mcol.pack_propagate(False)
+        self.music_title = tk.Label(mcol, text="Lo-Fi Vibes", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 9), anchor="w")
+        self.music_title.pack(fill="x")
+        self.music_sub = tk.Label(mcol, text="Playing", fg=SUB, bg=PILL_BG, font=("Segoe UI", 7), anchor="w")
+        self.music_sub.pack(fill="x")
+
+        self._music_btn(f_music, "⏮", lambda: self.ctrl.media_action("previous")).pack(side="left", padx=2)
+        self.play_btn = tk.Button(
+            f_music, text="⏸", command=lambda: self.ctrl.media_action("play_pause"),
+            bg=PILL_BG, fg=TEXT, activebackground=PILL_INNER, activeforeground=TEXT,
+            relief="flat", font=("Segoe UI", 11), width=3, cursor="hand2", bd=0,
+            highlightbackground=PILL_LINE, highlightthickness=1
+        )
+        self.play_btn.pack(side="left", padx=3, ipady=1)
+        self._music_btn(f_music, "⏭", lambda: self.ctrl.media_action("next")).pack(side="left", padx=2)
+        self._music_btn(f_music, "🔊", lambda: self.ctrl.media_action("mute")).pack(side="left", padx=(6, 2))
+        self._music_btn(f_music, "▾", lambda: self._render_state("idle")).pack(side="right", padx=(0, 4))
+
+    def _circle_btn(self, parent, kind: str, cmd, bg: str = PILL_INNER, ring: str = PILL_LINE) -> tk.Canvas:
+        cv = tk.Canvas(parent, width=36, height=36, bg=PILL_BG, highlightthickness=0, cursor="hand2")
+        cv.create_oval(2, 2, 34, 34, fill=bg, outline=ring, width=1.5)
+        if kind == "mic":
+            cv.create_oval(14.5, 9.5, 21.5, 20.5, outline=TEXT, width=1.8)
+            cv.create_arc(12, 13, 24, 24, start=180, extent=180, style="arc", outline=TEXT, width=1.8)
+            cv.create_line(18, 24, 18, 27, fill=TEXT, width=1.8)
+            cv.create_line(14.5, 27, 21.5, 27, fill=TEXT, width=1.8)
+        else:
+            cv.create_polygon(11, 18, 25, 11, 20, 26, 17, 19.5, fill=TEXT, outline="")
+        cv.bind("<Button-1>", lambda _e: cmd())
+        return cv
+
+    def _esc_pill(self, parent, cmd) -> tk.Canvas:
+        cv = tk.Canvas(parent, width=42, height=28, bg=PILL_BG, highlightthickness=0, cursor="hand2")
+        draw_round_rect(cv, 1, 1, 41, 27, r=12, fill=PILL_INNER, outline=PILL_LINE, width=1)
+        cv.create_text(21, 14, text="Esc", fill=TEXT, font=("Segoe UI Semibold", 8))
+        cv.bind("<Button-1>", lambda _e: cmd())
+        return cv
+
+    def _icon_close(self, parent, cmd) -> tk.Button:
+        return tk.Button(
+            parent, text="✕", command=cmd, bg=PILL_BG, fg=SUB,
+            activebackground=PILL_INNER, activeforeground=TEXT,
+            relief="flat", font=("Segoe UI", 10), width=3, cursor="hand2", bd=0
+        )
+
+    def _music_btn(self, parent, text: str, cmd) -> tk.Button:
+        return tk.Button(
+            parent, text=text, command=cmd, bg=PILL_BG, fg=TEXT,
+            activebackground=PILL_INNER, activeforeground=TEXT,
+            relief="flat", font=("Segoe UI", 10), width=2, cursor="hand2", bd=0
+        )
+
+    # ------------------------------------------------------------------ Detached Caption Pill
+    def _build_caption_window(self) -> None:
+        self.cap_win = tk.Toplevel(self.root)
+        self.cap_win.overrideredirect(True)
+        self.cap_win.attributes("-topmost", True)
+        self.cap_win.configure(bg=CAPTION_BG)
+        try:
+            self.cap_win.attributes("-alpha", self.ctrl.opacity)
+        except Exception:
+            pass
+        apply_smooth_window(self.cap_win, self.glow)
+
+        self.cap_card = tk.Frame(self.cap_win, bg=CAPTION_BG, padx=12, pady=8)
+        self.cap_card.pack(fill="both", expand=True)
+        self.cap_dot_cv = tk.Canvas(self.cap_card, width=10, height=10, bg=CAPTION_BG, highlightthickness=0)
+        self.cap_dot_id = self.cap_dot_cv.create_oval(1, 1, 9, 9, fill=self.accent, outline="")
+        self.cap_dot_cv.pack(side="left", padx=(0, 8), anchor="n", pady=5)
+
+        self.cap_text = tk.Text(
+            self.cap_card, bg=CAPTION_BG, fg=TEXT, relief="flat", wrap="word",
+            font=("Segoe UI", 10), highlightthickness=0, bd=0, padx=2, pady=0,
+            cursor="hand2", state="disabled", width=36, height=1, spacing2=3,
+        )
+        self.cap_text.pack(side="left", fill="both", expand=True)
+        self.cap_text.tag_config("unread", foreground="#5f7aa6", font=("Segoe UI", 10))
+        self.cap_text.tag_config("read", foreground=TEXT, font=("Segoe UI", 10))
+        self.cap_text.tag_config("active", background="#cfe3ff", foreground=TEXT, font=("Segoe UI Semibold", 10))
+
+        for w in (self.cap_win, self.cap_card, self.cap_text, self.cap_dot_cv):
+            w.bind("<Button-1>", lambda _e: self._dismiss_caption())
+
+        # Compact music waveform floating below pill in MUSIC state
+        self.music_wave = WaveformCanvas(self.cap_win, width=160, height=22, bars=24, bg=CAPTION_BG, color="#163b7a", accent=self.accent)
+
+        # Inline gate confirmation frame (shown only when Approvals = Ask)
+        self.gate_frame = tk.Frame(self.cap_win, bg=CAPTION_BG)
+        self.gate_lbl = tk.Label(self.gate_frame, text="", fg=TEXT, bg=CAPTION_BG, font=("Segoe UI", 8), wraplength=240, justify="left")
+        self.gate_lbl.pack(side="left", padx=(10, 8), pady=6)
+        tk.Button(self.gate_frame, text="Deny", command=lambda: self._answer_gate("n"),
+                  bg=SET_CARD, fg="#b91c1c", relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2").pack(side="right", padx=(2, 8), pady=5)
+        self.gate_always = tk.Button(self.gate_frame, text="Always", command=lambda: self._answer_gate("a"),
+                                     bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2")
+        tk.Button(self.gate_frame, text="Allow", command=lambda: self._answer_gate("y"),
+                  bg=self.accent, fg="#ffffff", relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=2, cursor="hand2").pack(side="right", padx=2, pady=5)
+
+        self.cap_win.withdraw()
+
+    def _dismiss_caption(self) -> None:
+        self._stop_highlight()
+        self.cap_win.withdraw()
+
+    def _stop_highlight(self) -> None:
+        if self._hl_timer:
+            try:
+                self.root.after_cancel(self._hl_timer)
+            except Exception:
+                pass
+            self._hl_timer = None
+
+    def _start_word_highlight(self, chunk_text: str, duration: float) -> None:
+        """Highlight each spoken word inside the caption card in sync with audio duration."""
+        import re
+        if self._gate_active:
+            return
+        cur = self._full_reply_text or self._caption_text or chunk_text
+        if chunk_text and chunk_text not in cur:
+            cur = (cur + " " + chunk_text).strip() if self._full_reply_text else chunk_text
+        self._show_caption(cur, dot_color=self.accent, highlight_mode=True)
+
+        # Find exact word ranges inside displayed caption matching this chunk
+        words = list(re.finditer(r"\S+", chunk_text))
+        if not words:
+            return
+        base_pos = cur.lower().find(chunk_text.strip()[:24].lower())
+        if base_pos < 0:
+            base_pos = 0
+        self._hl_words = [(base_pos + m.start(), base_pos + m.end()) for m in words]
+        self._hl_idx = 0
+        self._hl_step_ms = max(140, int((duration * 1000) / max(1, len(self._hl_words))))
+        self._stop_highlight()
+        self._step_word_highlight()
+
+    def _step_word_highlight(self) -> None:
+        if not self._hl_words or self._hl_idx >= len(self._hl_words):
+            self._hl_timer = None
+            return
+        s, e = self._hl_words[self._hl_idx]
+        self.cap_text.configure(state="normal")
+        self.cap_text.tag_remove("active", "1.0", "end")
+        if s > 0:
+            self.cap_text.tag_add("read", "1.0", f"1.0+{s}c")
+        self.cap_text.tag_add("active", f"1.0+{s}c", f"1.0+{e}c")
+        self.cap_text.tag_remove("unread", f"1.0+{s}c", f"1.0+{e}c")
+        self.cap_text.tag_remove("read", f"1.0+{s}c", f"1.0+{e}c")
+        self.cap_text.configure(state="disabled")
+        self._hl_idx += 1
+        self._hl_timer = self.root.after(self._hl_step_ms, self._step_word_highlight)
+
+    def _show_caption(self, text: str, dot_color: str = "", highlight_mode: bool = False) -> None:
+        if self._gate_active:
+            return
+        text = (text or "").strip()
+        if not text:
+            return
+        if not highlight_mode and text == self._caption_text and dot_color == self._caption_dot and self.cap_win.winfo_viewable():
+            return
+        self._caption_text = text
+        self._caption_dot = dot_color
+        self.music_wave.pack_forget()
+        self.gate_frame.pack_forget()
+        self.cap_card.pack(fill="both", expand=True)
+
+        if dot_color:
+            self.cap_dot_cv.itemconfigure(self.cap_dot_id, fill=dot_color)
+            self.cap_dot_cv.pack(side="left", padx=(0, 8), anchor="n", pady=5)
+        else:
+            self.cap_dot_cv.pack_forget()
+
+        # Auto-grow width (chars) and height (wrapped lines) with text length
+        chars_w = max(24, min(56, len(text) + 2))
+        import math as _m
+        est_lines = max(1, min(9, sum(max(1, _m.ceil(len(line) / max(1, chars_w - 4))) for line in text.splitlines())))
+
+        self.cap_text.configure(state="normal", width=chars_w, height=est_lines)
+        self.cap_text.delete("1.0", "end")
+        self.cap_text.insert("1.0", text, "unread" if highlight_mode else "read")
+        self.cap_text.configure(state="disabled")
+
+        w = max(220, min(520, chars_w * 8 + (46 if dot_color else 30)))
+        h = max(38, min(260, est_lines * 23 + 18))
+        self._position_caption(w, h)
+        self.cap_win.deiconify()
+        apply_smooth_window(self.cap_win, self.glow)
+
+    def _show_music_wave(self) -> None:
+        if self._gate_active:
+            return
+        self.cap_card.pack_forget()
+        self.gate_frame.pack_forget()
+        self.music_wave.pack(fill="both", expand=True)
+        self._position_caption(168, 24)
+        self.cap_win.deiconify()
+
+    def _show_gate(self, desc: str, allow_always: bool) -> None:
+        self._gate_active = True
+        self._stop_highlight()
+        self.cap_card.pack_forget()
+        self.music_wave.pack_forget()
+        self.gate_lbl.configure(text=f"Allow: {desc}?")
+        self.gate_always.pack_forget()
+        if allow_always:
+            self.gate_always.pack(side="right", padx=2, pady=5)
+        self.gate_frame.pack(fill="both", expand=True)
+        self.cap_win.update_idletasks()
+        w = max(360, self.gate_frame.winfo_reqwidth())
+        h = max(42, self.gate_frame.winfo_reqheight())
+        self._position_caption(w, h)
+        self.cap_win.deiconify()
+
+    def _answer_gate(self, ans: str) -> None:
+        self._gate_active = False
+        self.gate_frame.pack_forget()
+        self.cap_win.withdraw()
+        self.ctrl.answer_gate(ans)
+
+    def _position_caption(self, w: int, h: int) -> None:
+        px, py = self.root.winfo_x(), self.root.winfo_y()
+        cx = px + (self.pill_w - w) // 2
+        if self.ctrl.position == "bottom":
+            cy = py - h - 8
+        else:
+            cy = py + self.pill_h + 6
+        self.cap_win.geometry(f"{w}x{h}+{max(4, cx)}+{max(4, cy)}")
+
+    # ------------------------------------------------------------------ State Machine Rendering
+    def _render_state(self, state: str, caption: str = "", sub: str = "", dot_color: str = "") -> None:
+        if self._done_timer:
+            self.root.after_cancel(self._done_timer)
+            self._done_timer = None
+
+        self.state = state
+        for f in self.state_frames.values():
+            f.pack_forget()
+        self.state_frames[state].pack(fill="both", expand=True)
+
+        # Status dot color
+        dot_map = {
+            "idle": GREEN,
+            "listening": GREEN,
+            "understanding": "#a78bfa",
+            "working": self.accent,
+            "completed": GREEN,
+            "error": RED,
+            "music": GREEN,
+        }
+        self.status_dot_cv.itemconfigure(self.status_dot_id, fill=dot_map.get(state, GREEN))
+
+        if state == "idle":
+            if not self._gate_active:
+                self.cap_win.withdraw()
+        elif state == "listening":
+            self._show_caption(caption or self.ctrl.listen_caption())
+        elif state == "understanding":
+            self._show_caption(caption or "Understanding your request...")
+        elif state == "working":
+            self.work_sub.configure(text=sub or "Working...")
+            self._show_caption(caption or sub or "Working...", dot_color=self.accent)
+        elif state == "completed":
+            full = sub or "Your request is completed."
+            self._full_reply_text = full
+            self.done_sub.configure(text=full[:46] + ("..." if len(full) > 46 else ""))
+            self._show_caption(full, dot_color=GREEN, highlight_mode=bool(self._hl_timer))
+            hold_ms = min(22000, max(10000, 7000 + len(full) * 55))
+            self._done_timer = self.root.after(hold_ms, self._maybe_return_idle)
+        elif state == "error":
+            self.err_sub.configure(text=(sub or "Please try again.")[:52])
+            if caption:
+                self._show_caption(caption[:64], dot_color=RED)
+            else:
+                self.cap_win.withdraw()
+        elif state == "music":
+            self._show_music_wave()
+
+    def _maybe_return_idle(self) -> None:
+        if self.state != "completed":
+            return
+        if self.ctrl.speaker and self.ctrl.speaker.is_speaking():
+            self._done_timer = self.root.after(1500, self._maybe_return_idle)
+            return
+        self._stop_highlight()
+        self._render_state("idle")
+
+    def _on_mic_click(self) -> None:
+        # Paint LISTENING immediately on click (0ms lag) before starting the mic thread.
+        if not self.ctrl.busy and not self.ctrl.hands_free and not self.ctrl.listening_once:
+            self._render_state("listening", self.ctrl.listen_caption())
+        self.ctrl.listen_once()
+
+    def _animate(self) -> None:
+        if self.ctrl._closing:
+            return
+        if self.state == "listening":
+            self.mic_wave.step(mode="mic")
+        elif self.state == "understanding":
+            self.think_orb.step()
+        elif self.state == "working":
+            self.spinner.step()
+        elif self.state == "music" and self.ctrl.music_playing:
+            self.music_wave.step(mode="music")
+        self.root.after(80, self._animate)
+
+    # ------------------------------------------------------------------ Hotkeys & Drag
+    def _bind_hotkeys(self) -> None:
+        self.root.bind("<Escape>", lambda _e: self.ctrl.cancel())
+        self.root.bind("<Control-comma>", lambda _e: self.toggle_settings())
+        self.root.bind("<Control-m>", lambda _e: self.ctrl.listen_once())
+        self.root.bind("<Control-M>", lambda _e: self.ctrl.open_music_mode())
+        self.root.bind("<Control-space>", lambda _e: self.ctrl.toggle_hands_free())
+
+    def _start_drag(self, event) -> None:
+        self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+
+    def _on_drag(self, event) -> None:
+        if not self._drag_offset:
+            return
+        nx = event.x_root - self._drag_offset[0]
+        ny = event.y_root - self._drag_offset[1]
+        if abs(nx - self.root.winfo_x()) < 3 and abs(ny - self.root.winfo_y()) < 3:
+            return
+        self.root.geometry(f"+{nx}+{ny}")
+        if self.cap_win.winfo_viewable():
+            cw = self.cap_win.winfo_width()
+            ch = self.cap_win.winfo_height()
+            self._position_caption(cw, ch)
+
+    def _apply_appearance(self) -> None:
+        t = THEMES.get(self.ctrl.accent_theme, THEMES["blue"])
+        self.accent = t["accent"]
+        self.glow = t["glow"]
+        self.root.attributes("-topmost", self.ctrl.always_on_top)
+        self.cap_win.attributes("-topmost", self.ctrl.always_on_top)
+        if self._settings_win and self._settings_win.winfo_exists():
+            self._settings_win.attributes("-topmost", self.ctrl.always_on_top)
+            try:
+                self._settings_win.attributes("-alpha", self.ctrl.opacity)
+            except Exception:
+                pass
+        try:
+            self.root.attributes("-alpha", self.ctrl.opacity)
+            self.cap_win.attributes("-alpha", self.ctrl.opacity)
+        except Exception:
+            pass
+        self._draw_pill_bg()
+        self.spinner._arc = self.accent
+        self.think_orb._c1 = self.accent
+        self.mic_wave._accent = self.accent
+        self.music_wave._accent = self.accent
+        self.entry.configure(insertbackground=self.accent)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(8, (sw - self.pill_w) // 2)
+        y = (sh - self.pill_h - 60) if self.ctrl.position == "bottom" else 18
+        self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+{y}")
+
+    # ------------------------------------------------------------------ Input
+    def _clear_placeholder(self, _e=None) -> None:
+        if self._has_placeholder:
+            self._has_placeholder = False
+            self.entry_var.set("")
+            self.entry.configure(fg=TEXT)
+
+    def _restore_placeholder(self, _e=None) -> None:
+        if not self.entry_var.get().strip():
+            self._has_placeholder = True
+            self.entry_var.set(PLACEHOLDER)
+            self.entry.configure(fg=MUTED)
+
+    def _on_send(self) -> None:
+        if self._has_placeholder:
+            return
+        text = self.entry_var.get().strip()
+        if not text:
+            return
+        self.entry_var.set("")
+        self._restore_placeholder()
+        self.ctrl.submit_prompt(text)
+
+    # ------------------------------------------------------------------ Hidden Settings Window
+    def toggle_settings(self) -> None:
+        if self._settings_win and self._settings_win.winfo_exists():
+            self._settings_win.destroy()
+            self._settings_win = None
+            return
+        self._open_settings()
+
+    def _open_settings(self) -> None:
+        from .voice import list_input_devices
+        self._mic_choices = list_input_devices()
+
+        win = tk.Toplevel(self.root)
+        self._settings_win = win
+        win.title("Anu Settings")
+        win.overrideredirect(True)
+        win.attributes("-topmost", self.ctrl.always_on_top)
+        win.configure(bg=SET_BG)
+        try:
+            win.attributes("-alpha", self.ctrl.opacity)
+        except Exception:
+            pass
+
+        sw, sh = 740, 520
+        px, py = self.root.winfo_x(), self.root.winfo_y()
+        sx = max(12, min(px + (self.pill_w - sw) // 2, self.root.winfo_screenwidth() - sw - 12))
+        sy = max(12, py + self.pill_h + 14)
+        if sy + sh > self.root.winfo_screenheight() - 40:
+            sy = max(12, py - sh - 14)
+        win.geometry(f"{sw}x{sh}+{sx}+{sy}")
+        apply_smooth_window(win, self.glow)
+
+        container = tk.Frame(win, bg=SET_BG)
+        container.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # Header
+        hdr = tk.Frame(container, bg=SET_BG, height=46)
+        hdr.pack(fill="x", padx=16, pady=(8, 6))
+        lcv = tk.Canvas(hdr, width=26, height=26, bg=SET_BG, highlightthickness=0)
+        draw_anu_logo(lcv, 13, 13, s=9.5, fg=TEXT)
+        lcv.pack(side="left", padx=(2, 8))
+        tk.Label(hdr, text="Anu Settings", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 12)).pack(side="left")
+        tk.Label(hdr, text="●", fg=GREEN, bg=SET_BG, font=("Segoe UI", 9)).pack(side="left", padx=8)
+        tk.Button(hdr, text="✕", command=self.toggle_settings, bg=SET_BG, fg=SUB,
+                  activebackground=SET_CARD, activeforeground=TEXT, relief="flat",
+                  font=("Segoe UI", 11), width=3, cursor="hand2", bd=0).pack(side="right")
+
+        # Body: left sidebar + scrollable right page
+        body = tk.Frame(container, bg=SET_BG)
+        body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        side = tk.Frame(body, bg=SET_SIDE, width=188)
+        side.pack(side="left", fill="y", padx=(4, 12), pady=4)
+        side.pack_propagate(False)
+
+        right_wrap = tk.Frame(body, bg=SET_BG)
+        right_wrap.pack(side="left", fill="both", expand=True, padx=(0, 6), pady=4)
+
+        scroll_cv = tk.Canvas(right_wrap, bg=SET_BG, highlightthickness=0, bd=0)
+        scroll_bar = ttk.Scrollbar(right_wrap, orient="vertical", command=scroll_cv.yview)
+        self._s_content = tk.Frame(scroll_cv, bg=SET_BG)
+        self._s_content.bind(
+            "<Configure>",
+            lambda _e: scroll_cv.configure(scrollregion=scroll_cv.bbox("all"))
+        )
+        self._s_win_id = scroll_cv.create_window((0, 0), window=self._s_content, anchor="nw")
+        scroll_cv.bind(
+            "<Configure>",
+            lambda e: scroll_cv.itemconfigure(self._s_win_id, width=e.width - 6)
+        )
+        scroll_cv.configure(yscrollcommand=scroll_bar.set)
+        scroll_cv.pack(side="left", fill="both", expand=True)
+        scroll_bar.pack(side="right", fill="y")
+        self._s_scroll_cv = scroll_cv
+        win.bind("<MouseWheel>", lambda e: scroll_cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        self._s_nav: dict[str, tk.Button] = {}
+        self._s_pages: dict[str, tk.Frame] = {}
+
+        tabs = [
+            ("general", "⚙  General"),
+            ("apis", "🔑  APIs (Free)"),
+            ("voice", "🎙  Voice & Audio"),
+            ("appearance", "🎨  Appearance"),
+            ("hotkeys", "⌨  Hotkeys"),
+            ("permissions", "🛡  Permissions"),
+            ("about", "ⓘ  About"),
+        ]
+        for key, label in tabs:
+            b = tk.Button(
+                side, text=label, command=lambda k=key: self._switch_settings_tab(k),
+                bg=SET_SIDE, fg=SUB, activebackground=SET_ACTIVE, activeforeground=TEXT,
+                relief="flat", font=("Segoe UI", 9), anchor="w", padx=14, pady=9, cursor="hand2", bd=0
+            )
+            b.pack(fill="x", pady=1)
+            self._s_nav[key] = b
+
+        self._build_settings_general()
+        self._build_settings_apis()
+        self._build_settings_voice()
+        self._build_settings_appearance()
+        self._build_settings_hotkeys()
+        self._build_settings_permissions()
+        self._build_settings_about()
+        self._switch_settings_tab(self._settings_tab)
+
+    def _switch_settings_tab(self, name: str) -> None:
+        self._settings_tab = name
+        for p in self._s_pages.values():
+            p.pack_forget()
+        self._s_pages[name].pack(fill="both", expand=True)
+        for k, b in self._s_nav.items():
+            active = (k == name)
+            b.configure(bg=SET_ACTIVE if active else SET_SIDE, fg=TEXT if active else SUB)
+        if hasattr(self, "_s_scroll_cv"):
+            self._s_scroll_cv.yview_moveto(0)
+
+    def _setting_row(self, parent, label: str, value: bool, on_change) -> ToggleSwitch:
+        row = tk.Frame(parent, bg=SET_BG)
+        row.pack(fill="x", pady=6)
+        tk.Label(row, text=label, fg=TEXT, bg=SET_BG, font=("Segoe UI", 9)).pack(side="left")
+        sw = ToggleSwitch(row, value=value, on_change=on_change, bg=SET_BG, on_color=self.accent, off_color="#b7cae4")
+        sw.pack(side="right")
+        return sw
+
+    def _build_settings_general(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["general"] = p
+
+        tk.Label(p, text="Voice Settings", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 4))
+        mic_names = [label for _, label in self._mic_choices]
+        cur_idx = next((i for i, (dev, _) in enumerate(self._mic_choices) if dev == self.ctrl.mic_device), 0)
+        self._mic_var = tk.StringVar(value=mic_names[cur_idx])
+        cb = ttk.Combobox(p, textvariable=self._mic_var, values=mic_names, state="readonly")
+        cb.pack(fill="x", pady=(0, 6))
+        cb.bind("<<ComboboxSelected>>", self._on_mic_select)
+
+        self._sw_wake = self._setting_row(p, 'Wake Word ("Hey Anu")', self.ctrl.wake_word_enabled,
+                                          lambda v: self.ctrl.set_pref("wake_word", v))
+        self._sw_hf = self._setting_row(p, "Hands-Free Mode (Continuous)", self.ctrl.hands_free,
+                                        lambda v: self.ctrl.toggle_hands_free(v))
+        tk.Frame(p, bg=PILL_LINE, height=1).pack(fill="x", pady=6)
+
+        tk.Label(p, text="Appearance", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 2))
+        self._setting_row(p, "Always On Top", self.ctrl.always_on_top,
+                          lambda v: self.ctrl.set_pref("always_on_top", v))
+        tk.Frame(p, bg=PILL_LINE, height=1).pack(fill="x", pady=6)
+
+        tk.Label(p, text="Startup", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 2))
+        self._setting_row(p, "Launch on Startup", self.ctrl.autostart,
+                          lambda v: self.ctrl.set_pref("autostart", v))
+
+    def _build_settings_apis(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["apis"] = p
+
+        tk.Label(p, text="Multiple Free AI APIs & Fastest Models", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(2, 2))
+        tk.Label(p, text="Add any keys below (saved safely to .env). Click 'Get Free Key' to open the signup page in Brave, and 'Use' to switch instantly.",
+                 fg=SUB, bg=SET_BG, font=("Segoe UI", 8), wraplength=490, justify="left").pack(anchor="w", pady=(0, 6))
+
+        self._api_status_lbl = tk.Label(p, text=f"Active: {FREE_PROVIDERS.get(self.ctrl.active_provider, {}).get('label', self.ctrl.active_provider)}",
+                                        fg=self.accent, bg=SET_BG, font=("Segoe UI Semibold", 8))
+        self._api_status_lbl.pack(anchor="w", pady=(0, 4))
+
+        self._setting_row(p, "Auto-Fallback to Next API on 429 / Error", self.ctrl.auto_fallback,
+                          lambda v: self.ctrl.set_pref("auto_fallback", v))
+
+        self._api_key_vars: dict[str, tk.StringVar] = {}
+        self._api_model_vars: dict[str, tk.StringVar] = {}
+        self._api_dots: dict[str, tk.Label] = {}
+        self._custom_url_var = tk.StringVar(value=(self.ctrl.settings.custom_base_url if self.ctrl.settings else ""))
+
+        for pid, meta in FREE_PROVIDERS.items():
+            card = tk.Frame(p, bg=SET_CARD, padx=10, pady=8, highlightbackground=PILL_LINE, highlightthickness=1)
+            card.pack(fill="x", pady=4)
+
+            top = tk.Frame(card, bg=SET_CARD)
+            top.pack(fill="x")
+            has_key = bool(self.ctrl.settings and self.ctrl.settings.get_api_key(pid))
+            is_cur = (pid == self.ctrl.active_provider)
+            dot = tk.Label(top, text="●" if has_key else "○", fg=GREEN if has_key else MUTED, bg=SET_CARD, font=("Segoe UI", 9))
+            dot.pack(side="left", padx=(0, 5))
+            self._api_dots[pid] = dot
+            tk.Label(top, text=meta["label"], fg=TEXT, bg=SET_CARD, font=("Segoe UI Semibold", 9)).pack(side="left")
+            if is_cur:
+                tk.Label(top, text="ACTIVE", fg=self.accent, bg=SET_ACTIVE, font=("Segoe UI Semibold", 7), padx=6, pady=1).pack(side="left", padx=6)
+            tk.Button(top, text="Get Free Key ↗", command=lambda u=meta["signup_url"]: open_url_in_browser(u, "brave"),
+                      bg=SET_CARD, fg=self.accent, relief="flat", font=("Segoe UI Semibold", 8), cursor="hand2", bd=0).pack(side="right")
+
+            tk.Label(card, text=meta["note"], fg=SUB, bg=SET_CARD, font=("Segoe UI", 7)).pack(anchor="w", pady=(1, 4))
+
+            row = tk.Frame(card, bg=SET_CARD)
+            row.pack(fill="x")
+            kv = tk.StringVar(value="")
+            self._api_key_vars[pid] = kv
+            ent = tk.Entry(row, textvariable=kv, show="•", bg=PILL_BG, fg=TEXT, relief="flat",
+                           font=("Segoe UI", 8), highlightbackground=PILL_LINE, highlightthickness=1)
+            ent.pack(side="left", fill="x", expand=True, ipady=3)
+
+            mv = tk.StringVar(value=(self.ctrl.settings.get_model(pid) if self.ctrl.settings else meta["default_model"]) or meta["default_model"])
+            self._api_model_vars[pid] = mv
+            mcb = ttk.Combobox(row, textvariable=mv, values=meta["fast_models"], width=22)
+            mcb.pack(side="left", padx=(5, 4))
+
+            tk.Button(row, text="Save", command=lambda k=pid: self._on_save_api(k),
+                      bg=SET_ACTIVE, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=3, cursor="hand2").pack(side="left", padx=2)
+            tk.Button(row, text="Use", command=lambda k=pid: self._on_use_api(k),
+                      bg=self.accent, fg="#ffffff", relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=3, cursor="hand2").pack(side="left", padx=(2, 0))
+
+            if pid == "custom":
+                urow = tk.Frame(card, bg=SET_CARD)
+                urow.pack(fill="x", pady=(4, 0))
+                tk.Label(urow, text="Base URL:", fg=SUB, bg=SET_CARD, font=("Segoe UI", 7)).pack(side="left", padx=(0, 4))
+                tk.Entry(urow, textvariable=self._custom_url_var, bg=PILL_BG, fg=TEXT, relief="flat",
+                         font=("Segoe UI", 8), highlightbackground=PILL_LINE, highlightthickness=1).pack(side="left", fill="x", expand=True, ipady=2)
+
+    def _on_save_api(self, pid: str) -> None:
+        key = self._api_key_vars[pid].get().strip()
+        model = self._api_model_vars[pid].get().strip()
+        burl = self._custom_url_var.get().strip() if pid == "custom" else ""
+        msg = self.ctrl.save_provider_key(pid, key, base_url=burl, model=model)
+        self._api_key_vars[pid].set("")
+        if self.ctrl.settings and self.ctrl.settings.get_api_key(pid):
+            self._api_dots[pid].configure(text="●", fg=GREEN)
+        self._api_status_lbl.configure(text=msg, fg=GREEN)
+
+    def _on_use_api(self, pid: str) -> None:
+        key = self._api_key_vars[pid].get().strip()
+        if key:
+            self._on_save_api(pid)
+        model = self._api_model_vars[pid].get().strip()
+        ok, msg = self.ctrl.switch_provider(pid, model=model or None)
+        self._api_status_lbl.configure(text=msg, fg=GREEN if ok else RED)
+        if ok:
+            self._render_state("completed", sub=msg)
+
+    def _build_settings_voice(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["voice"] = p
+
+        tk.Label(p, text="Language (English or Hinglish only)", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
+        lang_labels = [l for l, _ in LANGUAGE_CHOICES]
+        cur_lang = next((l for l, code in LANGUAGE_CHOICES if code == self.ctrl.language), lang_labels[0])
+        self._lang_var = tk.StringVar(value=cur_lang)
+        lcb = ttk.Combobox(p, textvariable=self._lang_var, values=lang_labels, state="readonly")
+        lcb.pack(fill="x", pady=(0, 6))
+        lcb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref(
+            "language", next(code for l, code in LANGUAGE_CHOICES if l == self._lang_var.get())))
+
+        tk.Label(p, text="Cute Girl Voice", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
+        vrow = tk.Frame(p, bg=SET_BG)
+        vrow.pack(fill="x", pady=(0, 6))
+        vlabels = [v[0] for v in VOICE_PRESETS]
+        cur_v = next((v[0] for v in VOICE_PRESETS if v[1] == self.ctrl.tts_voice), vlabels[0])
+        self._voice_var = tk.StringVar(value=cur_v)
+        vcb = ttk.Combobox(vrow, textvariable=self._voice_var, values=vlabels, state="readonly", width=22)
+        vcb.pack(side="left", fill="x", expand=True)
+        vcb.bind("<<ComboboxSelected>>", self._on_voice_select)
+        tk.Button(vrow, text="Test", command=lambda: self.ctrl.speak("Hi! I am Anu, ready to help you!"),
+                  bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(6, 0))
+
+        wrow = tk.Frame(p, bg=SET_BG)
+        wrow.pack(fill="x", pady=(2, 4))
+        tk.Label(wrow, text="Whisper Model:", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(side="left")
+        self._whisper_var = tk.StringVar(value=self.ctrl.whisper_model)
+        wcb = ttk.Combobox(wrow, textvariable=self._whisper_var, values=WHISPER_CHOICES, state="readonly", width=10)
+        wcb.pack(side="left", padx=6)
+        wcb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref("whisper_model", self._whisper_var.get()))
+        tk.Button(wrow, text="Test Mic", command=self.ctrl.test_mic,
+                  bg=SET_CARD, fg=self.accent, relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=3, cursor="hand2").pack(side="right")
+
+        self._mic_test_lbl = tk.Label(p, text="", fg=SUB, bg=SET_BG, font=("Segoe UI", 8), anchor="w")
+        self._mic_test_lbl.pack(fill="x", pady=(0, 2))
+
+        self._setting_row(p, "Voice Output (TTS)", self.ctrl.voice_out,
+                          lambda v: self.ctrl.set_pref("voice_out", v))
+        self._setting_row(p, "Barge-In (Headphones)", self.ctrl.barge_in,
+                          lambda v: self.ctrl.set_pref("barge_in", v))
+
+    def _build_settings_appearance(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["appearance"] = p
+
+        tk.Label(p, text="Glass Opacity", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 2))
+        op = tk.Scale(
+            p, from_=0.78, to=1.0, resolution=0.02, orient="horizontal",
+            bg=SET_BG, fg=TEXT, troughcolor=SET_CARD, highlightthickness=0, bd=0,
+            command=lambda val: self.ctrl.set_pref("opacity", float(val))
+        )
+        op.set(self.ctrl.opacity)
+        op.pack(fill="x", pady=(0, 8))
+
+        tk.Label(p, text="Accent Glow", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 4))
+        trow = tk.Frame(p, bg=SET_BG)
+        trow.pack(fill="x", pady=(0, 8))
+        for key, label in [("blue", "Electric Blue"), ("purple", "Blue-Purple"), ("pink", "Soft Pink")]:
+            tk.Button(trow, text=label, command=lambda k=key: self.ctrl.set_pref("accent_theme", k),
+                      bg=SET_CARD, fg=THEMES[key]["accent"], relief="flat", font=("Segoe UI Semibold", 8),
+                      padx=10, pady=5, cursor="hand2").pack(side="left", padx=(0, 6))
+
+        tk.Label(p, text="Position", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 4))
+        prow = tk.Frame(p, bg=SET_BG)
+        prow.pack(fill="x", pady=(0, 6))
+        for pos, label in [("top", "Top Center"), ("bottom", "Bottom Center")]:
+            tk.Button(prow, text=label, command=lambda v=pos: self.ctrl.set_pref("position", v),
+                      bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8),
+                      padx=12, pady=5, cursor="hand2").pack(side="left", padx=(0, 6))
+
+        self._setting_row(p, "Always On Top", self.ctrl.always_on_top,
+                          lambda v: self.ctrl.set_pref("always_on_top", v))
+
+    def _build_settings_hotkeys(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["hotkeys"] = p
+        rows = [
+            ('Say "Hey Anu"', "Auto-open mic & listen to task"),
+            ("Double-click A logo", "Open / Close Settings"),
+            ("Ctrl + ,", "Open / Close Settings"),
+            ("Esc", "Cancel / Stop current action"),
+            ("Enter", "Send prompt"),
+            ("Ctrl + M", "Start / Stop Mic listening"),
+            ("Ctrl + Space", "Toggle Hands-Free Mode"),
+            ("Ctrl + Shift + M", "Open compact Music bar"),
+        ]
+        for key, desc in rows:
+            r = tk.Frame(p, bg=SET_CARD, padx=10, pady=6)
+            r.pack(fill="x", pady=3)
+            tk.Label(r, text=key, fg=self.accent, bg=SET_CARD, font=("Segoe UI Semibold", 8), width=18, anchor="w").pack(side="left")
+            tk.Label(r, text=desc, fg=TEXT, bg=SET_CARD, font=("Segoe UI", 8)).pack(side="left")
+
+    def _build_settings_permissions(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["permissions"] = p
+
+        self._setting_row(p, "Auto-Approve All Apps & Actions", self.ctrl.auto_approve,
+                          lambda v: self.ctrl.set_pref("auto_approve", v))
+        tk.Label(
+            p,
+            text="When enabled, Anu opens any installed app and performs screen/media actions without asking every time. Destructive commands (rm, del, format) and .env/.ssh files remain blocked.",
+            fg=SUB, bg=SET_BG, font=("Segoe UI", 8), wraplength=330, justify="left"
+        ).pack(anchor="w", pady=(2, 10))
+
+        tk.Label(p, text="Allowed Folders", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w")
+        dirs = "\n".join(f"• {d}" for d in (self.ctrl.settings.allowed_dirs if self.ctrl.settings else []))
+        tk.Label(p, text=dirs or "(loading...)", fg=MUTED, bg=SET_BG, font=("Segoe UI", 8), justify="left").pack(anchor="w", pady=(4, 0))
+
+    def _build_settings_about(self) -> None:
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["about"] = p
+
+        tk.Label(p, text="Anu — Autonomous AI Desktop Agent", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 2))
+        tk.Label(p, text="Floating glassmorphism interface powered by Gemini + local Whisper STT + Edge TTS.",
+                 fg=SUB, bg=SET_BG, font=("Segoe UI", 8), wraplength=330, justify="left").pack(anchor="w", pady=(0, 10))
+
+        tk.Label(p, text="Gemini Model", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
+        cur_m = self.ctrl.settings.gemini_model if self.ctrl.settings else MODEL_CHOICES[0]
+        self._model_var = tk.StringVar(value=cur_m)
+        mcb = ttk.Combobox(p, textvariable=self._model_var, values=MODEL_CHOICES, state="readonly")
+        mcb.pack(fill="x", pady=(0, 10))
+        mcb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref("gemini_model", self._model_var.get()))
+
+        tk.Button(p, text="Open Music Bar", command=lambda: (self.toggle_settings(), self.ctrl.open_music_mode()),
+                  bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w", pady=(0, 8))
+        tk.Button(p, text="Quit Anu", command=self.close,
+                  bg="#fdecef", fg="#b91c1c", relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w")
+
+    def _on_mic_select(self, _e=None) -> None:
+        chosen = self._mic_var.get()
+        dev = next((d for d, lbl in self._mic_choices if lbl == chosen), None)
+        self.ctrl.set_pref("mic_device", dev)
+
+    def _on_voice_select(self, _e=None) -> None:
+        chosen = self._voice_var.get()
+        vid = next((v[1] for v in VOICE_PRESETS if v[0] == chosen), VOICE_PRESETS[0][1])
+        self.ctrl.set_pref("tts_voice", vid)
+        self.ctrl.speak("Voice updated! How do I sound now?")
+
+    # ------------------------------------------------------------------ Event Queue
+    def _drain_events(self) -> None:
+        if self.ctrl._closing:
+            return
+        import time as _t
+        latest_level = None
+        latest_live_cap = None
+        while True:
+            try:
+                ev = self.ctrl.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "level":
+                latest_level = ev[1]
+            elif kind == "live_caption":
+                latest_live_cap = ev[1]
+            elif kind == "prefs":
+                self._apply_appearance()
+                if self._settings_win and self._settings_win.winfo_exists():
+                    if hasattr(self, "_sw_hf"):
+                        self._sw_hf.set(self.ctrl.hands_free)
+                    if hasattr(self, "_sw_wake"):
+                        self._sw_wake.set(self.ctrl.wake_word_enabled)
+            elif kind == "ready":
+                self._apply_appearance()
+                self._render_state("idle")
+                self.ctrl.speak("Hey! Anu is here for you.")
+            elif kind == "init_error":
+                self._render_state("error", caption=ev[1][:64], sub=ev[1])
+            elif kind == "state":
+                self._render_state(ev[1], caption=ev[2] if len(ev) > 2 else "")
+            elif kind == "working":
+                self._render_state("working", caption=ev[2], sub=ev[1])
+            elif kind == "completed":
+                latest_live_cap = None
+                self._render_state("completed", sub=ev[1])
+            elif kind == "error":
+                latest_live_cap = None
+                self._render_state("error", caption=ev[1], sub=ev[1])
+            elif kind == "music":
+                _, title, sub, playing = ev
+                self.music_title.configure(text=title)
+                self.music_sub.configure(text=sub)
+                self.play_btn.configure(text="⏸" if playing else "▶")
+                self._render_state("music")
+            elif kind == "caption":
+                self._show_caption(ev[1], dot_color=self.accent)
+            elif kind == "speak_chunk":
+                self._start_word_highlight(ev[1], ev[2])
+            elif kind == "mic_test":
+                if self._settings_win and self._settings_win.winfo_exists() and hasattr(self, "_mic_test_lbl"):
+                    self._mic_test_lbl.configure(text=ev[1])
+            elif kind == "reminder":
+                self._render_state("completed", sub=ev[1])
+                self.ctrl.speak(ev[1])
+            elif kind == "gate_ask":
+                self._show_gate(ev[1], ev[2])
+        if latest_level is not None:
+            self.mic_wave.set_level(latest_level)
+        if latest_live_cap is not None and (_t.monotonic() - self._last_cap_draw >= 0.11):
+            self._last_cap_draw = _t.monotonic()
+            self._full_reply_text = latest_live_cap
+            self._show_caption(latest_live_cap, dot_color=self.accent, highlight_mode=bool(self._hl_timer))
+        self.root.after(25, self._drain_events)
+
+    def close(self) -> None:
+        self.ctrl.shutdown()
+        if self._settings_win and self._settings_win.winfo_exists():
+            self._settings_win.destroy()
+        self.cap_win.destroy()
+        self.root.destroy()
+
+    def _keep_on_top(self) -> None:
+        if self.ctrl._closing:
+            return
+        if self.ctrl.always_on_top:
+            try:
+                if self.root.state() in ("withdrawn", "iconic"):
+                    self.root.deiconify()
+                # Clamp back onto visible screen if dragged off-edge or monitor changed
+                sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+                x, y = self.root.winfo_x(), self.root.winfo_y()
+                nx = max(4, min(x, sw - self.pill_w - 4))
+                ny = max(4, min(y, sh - self.pill_h - 4))
+                if nx != x or ny != y:
+                    self.root.geometry(f"+{nx}+{ny}")
+                force_hwnd_topmost(self.root)
+                if self.cap_win.winfo_viewable():
+                    force_hwnd_topmost(self.cap_win)
+                if self._settings_win and self._settings_win.winfo_exists():
+                    force_hwnd_topmost(self._settings_win)
+            except Exception:
+                pass
+        self.root.after(1200, self._keep_on_top)
+
+    def _periodic_trim(self) -> None:
+        if self.ctrl._closing:
+            return
+        if not self.ctrl.busy:
+            import gc
+            gc.collect()
+        self.root.after(120000, self._periodic_trim)
+
+    def run(self) -> int:
+        self.root.mainloop()
+        return 0
+
+
+def run_topbar(settings=None) -> int:
+    from .startup import acquire_single_instance
+    if not acquire_single_instance():
+        return 0
+    return AnuFloatingUI(settings).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_topbar())

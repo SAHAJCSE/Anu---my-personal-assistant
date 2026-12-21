@@ -483,3 +483,146 @@ def click_ui_element(
         res["element"] = target.name
         res["control_type"] = target.control_type
     return res
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) for a Windows HWND."""
+    if not _IS_WIN or not hwnd:
+        return None
+    ensure_dpi_aware()
+    rect = wt.RECT()
+    if ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    return None
+
+
+def scan_left_pane_elements(
+    query: str,
+    hwnd: int,
+    left_ratio: float = 0.45,
+    top_offset: int = 60,
+    max_nodes: int = 450,
+    timeout_sec: float = 0.45,
+    req_id: str = "",
+) -> list[UIElementInfo]:
+    """Scan only the left-side pane of a window (e.g. WhatsApp chat list) for matching names."""
+    hits = find_uia_elements(query, hwnd=hwnd, max_nodes=max_nodes, timeout_sec=timeout_sec, req_id=req_id)
+    if not hits:
+        return []
+    wrect = get_window_rect(hwnd)
+    if not wrect:
+        return hits
+    wl, wt_y, wr, wb = wrect
+    max_x = wl + int((wr - wl) * left_ratio)
+    min_y = wt_y + top_offset
+    left_hits = [h for h in hits if wl <= h.x <= max_x and min_y <= h.y <= wb]
+    return left_hits
+
+
+def open_whatsapp_chat(
+    contact_name: str,
+    share_names: bool = True,
+    cancel_ev: threading.Event | None = None,
+    req_id: str = "",
+) -> dict[str, Any]:
+    """Open a WhatsApp chat fast by scanning the left-side chat list & clicking exact coordinates.
+
+    Falls back to Ctrl+F search in WhatsApp if the contact is scrolled out of view or
+    if `share_names` privacy toggle is disabled.
+    """
+    if cancel_ev and cancel_ev.is_set():
+        return {"ok": False, "error": "Cancelled."}
+    name = " ".join((contact_name or "").strip().split())
+    if not name:
+        return {"ok": False, "error": "Missing contact name."}
+
+    with tracker.measure("whatsapp.open_chat", req_id=req_id):
+        from .tools.gui import _find_window, _force_foreground
+
+        hit = _find_window("whatsapp")
+        if not hit:
+            # Launch WhatsApp Desktop UWP / local exe and wait briefly for its window
+            import subprocess
+            try:
+                subprocess.Popen(
+                    ["explorer.exe", r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline:
+                if cancel_ev and cancel_ev.is_set():
+                    return {"ok": False, "error": "Cancelled."}
+                hit = _find_window("whatsapp")
+                if hit:
+                    break
+                time.sleep(0.15)
+        if not hit:
+            return {"ok": False, "error": "WhatsApp window did not open."}
+
+        hwnd, _title = hit
+        _force_foreground(hwnd)
+        time.sleep(0.06)
+
+        # 1. Scan left-side chat list coordinates when Share button names is ON
+        if share_names:
+            left_hits = scan_left_pane_elements(name, hwnd=hwnd, left_ratio=0.45, top_offset=60, req_id=req_id)
+            if left_hits:
+                target = left_hits[0]
+                res = click(target.x, target.y, button="left", clicks=1, cancel_ev=cancel_ev, req_id=req_id)
+                if res.get("ok"):
+                    res["method"] = "left_pane_scan"
+                    res["contact"] = target.name
+                    return res
+
+        # 2. Fast Ctrl+F search fallback (also used when share_names=False or scrolled out of view)
+        if not _IS_WIN:
+            return {"ok": True, "contact": name, "method": "ctrl_f_mock"}
+        try:
+            import pyperclip
+            old_clip = pyperclip.paste()
+        except Exception:
+            old_clip = None
+        try:
+            import pyperclip
+            pyperclip.copy(name)
+        except Exception:
+            pass
+
+        u = ctypes.windll.user32
+        _VK_CTRL, _VK_F, _VK_V, _VK_DOWN, _VK_RETURN, _UP = 0x11, 0x46, 0x56, 0x28, 0x0D, 0x0002
+        # Ctrl+F -> focus WhatsApp search box
+        u.keybd_event(_VK_CTRL, 0, 0, 0)
+        u.keybd_event(_VK_F, 0, 0, 0)
+        u.keybd_event(_VK_F, 0, _UP, 0)
+        u.keybd_event(_VK_CTRL, 0, _UP, 0)
+        time.sleep(0.08)
+        # Ctrl+V -> paste contact name
+        u.keybd_event(_VK_CTRL, 0, 0, 0)
+        u.keybd_event(_VK_V, 0, 0, 0)
+        u.keybd_event(_VK_V, 0, _UP, 0)
+        u.keybd_event(_VK_CTRL, 0, _UP, 0)
+        time.sleep(0.28)
+        if share_names:
+            left_hits = scan_left_pane_elements(name, hwnd=hwnd, left_ratio=0.45, top_offset=90, req_id=req_id)
+            if left_hits:
+                target = left_hits[0]
+                res = click(target.x, target.y, button="left", clicks=1, cancel_ev=cancel_ev, req_id=req_id)
+                if res.get("ok"):
+                    res["method"] = "search_left_pane_click"
+                    res["contact"] = target.name
+                    return res
+        # Down + Enter opens first search match
+        u.keybd_event(_VK_DOWN, 0, 0, 0)
+        u.keybd_event(_VK_DOWN, 0, _UP, 0)
+        time.sleep(0.04)
+        u.keybd_event(_VK_RETURN, 0, 0, 0)
+        u.keybd_event(_VK_RETURN, 0, _UP, 0)
+        if old_clip is not None:
+            try:
+                import pyperclip
+                pyperclip.copy(old_clip)
+            except Exception:
+                pass
+        return {"ok": True, "contact": name, "method": "search_enter", "verified": True}

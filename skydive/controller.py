@@ -238,11 +238,13 @@ class AgentController:
         self.busy = False
         self.hands_free = False
         self.listening_once = False
+        self.mic_muted = False
         self.wake_word_enabled = True
         self.music_playing = False
         self.voice_out = True
         self.barge_in = False
         self.noise_cancellation = True
+        self.share_button_names = True
         self.auto_approve = True
         self.auto_memory = True
         self.language = "hinglish"
@@ -343,6 +345,8 @@ class AgentController:
                     self.tts_volume = 100
             self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
             self.noise_cancellation = (mem.get_meta("noise_cancellation") != "0")
+            self.share_button_names = (mem.get_meta("share_button_names") != "0")
+            self.engine.share_button_names = self.share_button_names
             self.voice_out = (mem.get_meta("voice_out") != "0")
             self.wake_word_enabled = (mem.get_meta("wake_word") != "0")
             self.hands_free = (mem.get_meta("hands_free") == "1")
@@ -501,7 +505,36 @@ class AgentController:
         self._emit("mic_permission", self.mic_status, self.mic_detail)
         return self.mic_status, self.mic_detail
 
+    def toggle_mute(self, force: bool | None = None) -> bool:
+        """Mute or unmute microphone + speech output (Ctrl+Space+M)."""
+        target = (not self.mic_muted) if force is None else bool(force)
+        if target == self.mic_muted:
+            return self.mic_muted
+        self.mic_muted = target
+        if self.mic_muted:
+            self.listening_once = False
+            self._hf_stop.set()
+            self._wake_stop.set()
+            if self.speaker:
+                self.speaker.interrupt()
+            if not self.busy:
+                self._emit("state", "idle", "")
+            self._emit("mute_state", True)
+            self._emit("caption", "Mic muted (Ctrl+Space+M to unmute)")
+        else:
+            self._emit("mute_state", False)
+            self._emit("caption", "Mic unmuted")
+            if self.hands_free and not self._closing and self.mic_status == "granted":
+                self._hf_stop.clear()
+                threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
+            elif self.wake_word_enabled and not self._closing and self.mic_status == "granted":
+                self._start_wake_listener()
+        return self.mic_muted
+
     def listen_once(self) -> None:
+        if self.mic_muted:
+            self._emit("caption", "Mic is muted (press Ctrl+Space+M to unmute).")
+            return
         if self.hands_free:
             # Keep Hands-Free alive! Just interrupt current speech so mic listens immediately.
             if self.speaker:
@@ -767,7 +800,7 @@ class AgentController:
         shown_listening = False
         err_streak = 0
         while self.hands_free and not self._hf_stop.is_set() and not self._closing:
-            if self.busy or (self.speaker and self.speaker.is_speaking()):
+            if self.mic_muted or self.busy or (self.speaker and self.speaker.is_speaking()):
                 shown_listening = False
                 self._hf_stop.wait(0.10)
                 continue
@@ -883,7 +916,7 @@ class AgentController:
         )
         while self.wake_word_enabled and not self._wake_stop.is_set() and not self._closing:
             speaking = bool(self.speaker and self.speaker.is_speaking())
-            if self.busy or self.hands_free or self.listening_once or speaking or self.agent is None:
+            if self.mic_muted or self.busy or self.hands_free or self.listening_once or speaking or self.agent is None:
                 self._wake_stop.wait(0.20)
                 continue
             try:
@@ -1136,6 +1169,8 @@ class AgentController:
                 for cmd in cmds:
                     if self._cancel_ev.is_set() or (not has_followup and seq != self._turn_seq):
                         return
+                    if cmd.intent == "whatsapp_chat":
+                        cmd.extra["share_names"] = self.share_button_names
                     res = self.engine.try_execute_command(cmd, req_id=rid, target=target, cancel_ev=self._cancel_ev)
                     if res.ok:
                         any_ok = True
@@ -1170,6 +1205,9 @@ class AgentController:
             if not res.ok and res.data.get("needs_vision") and self.agent is not None:
                 self._emit("state", "understanding", f"Looking for {text}...")
                 self._run_agent(seq, text, done_ev)
+                return
+            if res.kind == "mute_mic":
+                self.toggle_mute(bool(res.data.get("muted", True)))
                 return
             if res.kind == "language":
                 lang = str(res.data.get("language") or "hinglish").lower()
@@ -1495,6 +1533,11 @@ class AgentController:
             self.noise_cancellation = bool(value)
             if self.mem:
                 self.mem.set_meta("noise_cancellation", "1" if self.noise_cancellation else "0")
+        elif key == "share_button_names":
+            self.share_button_names = bool(value)
+            self.engine.share_button_names = self.share_button_names
+            if self.mem:
+                self.mem.set_meta("share_button_names", "1" if self.share_button_names else "0")
         elif key == "always_on_top":
             self.always_on_top = bool(value)
             if self.mem:

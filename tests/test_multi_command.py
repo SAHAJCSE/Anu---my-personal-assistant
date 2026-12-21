@@ -78,3 +78,38 @@ def test_language_switch_updates_prompt_and_tts_voice():
     )
     prompt = build_system_prompt(ctx)
     assert "Devanagari" in prompt
+
+
+@pytest.mark.parametrize("phrase,exp_intent,exp_query", [
+    ("take ss", "win_shortcut", "screenshot_clipboard"),
+    ("paste ss", "win_shortcut", "paste"),
+    ("paste screenshot", "win_shortcut", "paste"),
+    ("click photo", "camera_photo", ""),
+    ("photo khicho", "camera_photo", ""),
+    ("open pictures", "open_app", "pictures"),
+    ("open yt carryminati", "yt_channel", "carryminati"),
+    ("open yt carryminati subscribe them", "yt_channel", "carryminati"),
+    ("subscribe them", "yt_subscribe", ""),
+])
+def test_ss_paste_camera_folder_and_yt_commands(phrase, exp_intent, exp_query):
+    cmd = CommandParser.parse(phrase)
+    assert cmd is not None, f"Failed to parse {phrase!r}"
+    assert cmd.intent == exp_intent
+    if exp_query:
+        assert cmd.query.lower() == exp_query.lower()
+
+
+@pytest.mark.parametrize("phrase,exp_query", [
+    ("open my portfolio", "portfolio"),
+    ("open duwarka portfolio", "duwarka portfolio"),
+    ("open duwarkadev", "duwarkadev"),
+    ("open fintrack", "fintrack"),
+    ("open my rival", "rival"),
+    ("open claude", "claude"),
+    ("open ai studio", "ai studio"),
+    ("open my rival github", "rival github"),
+])
+def test_custom_site_shortcuts(phrase, exp_query):
+    cmd = CommandParser.parse(phrase)
+    assert cmd is not None and cmd.intent == "open_app"
+    assert cmd.query == exp_query

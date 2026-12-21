@@ -3,7 +3,7 @@ import ctypes
 import time
 
 _WIN, _CTRL, _SHIFT, _ALT = 0x5B, 0x11, 0x10, 0x12
-_ESC, _TAB, _RIGHT, _LEFT, _PERIOD = 0x1B, 0x09, 0x27, 0x25, 0xBE
+_ESC, _TAB, _RIGHT, _LEFT, _PERIOD, _SPACE, _PRTSCR = 0x1B, 0x09, 0x27, 0x25, 0xBE, 0x20, 0x2C
 _A, _D, _E, _N, _P, _R, _S, _U, _V, _X = 0x41, 0x44, 0x45, 0x4E, 0x50, 0x52, 0x53, 0x55, 0x56, 0x58
 _UP = 0x0002
 
@@ -36,6 +36,9 @@ _WIN_SHORTCUTS: dict[str, tuple[tuple[int, ...], str]] = {
     "notifications": ((_WIN, _N), "Opened Notifications."),
     "clipboard_history": ((_WIN, _V), "Opened Clipboard History."),
     "screenshot_snip": ((_WIN, _SHIFT, _S), "Opened Snipping Tool."),
+    "screenshot_clipboard": ((_PRTSCR,), "Captured screenshot to clipboard."),
+    "paste": ((_CTRL, _V), "Pasted from clipboard."),
+    "camera_shutter": ((_SPACE,), "Clicked photo."),
     "run_dialog": ((_WIN, _R), "Opened Run dialog."),
     "windows_search": ((_WIN, _S), "Opened Windows Search."),
     "emoji_picker": ((_WIN, _PERIOD), "Opened Emoji Picker."),

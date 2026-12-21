@@ -84,7 +84,24 @@ _FAST_LAUNCH: dict[str, tuple[str, str]] = {
     "takeuforward": ("url", "https://takeuforward.org"),
     "github": ("url", "https://github.com"),
     "chatgpt": ("url", "https://chatgpt.com"),
-    "claude": ("url", "https://claude.ai"),
+    "claude": ("url", "https://claude.ai/new"),
+    "ai studio": ("url", "https://aistudio.google.com/apps"),
+    "aistudio": ("url", "https://aistudio.google.com/apps"),
+    "google ai studio": ("url", "https://aistudio.google.com/apps"),
+    "portfolio": ("url", "https://sahaj67.vercel.app/"),
+    "my portfolio": ("url", "https://sahaj67.vercel.app/"),
+    "sahaj portfolio": ("url", "https://sahaj67.vercel.app/"),
+    "duwarka portfolio": ("url", "https://duwarkadev.vercel.app/"),
+    "dwarka portfolio": ("url", "https://duwarkadev.vercel.app/"),
+    "duwarkadev": ("url", "https://duwarkadev.vercel.app/"),
+    "duwarka": ("url", "https://duwarkadev.vercel.app/"),
+    "fintrack": ("url", "https://fintrackai-g9-fee-project.vercel.app/"),
+    "fintrack ai": ("url", "https://fintrackai-g9-fee-project.vercel.app/"),
+    "rival": ("url", "https://fintrackai-g9-fee-project.vercel.app/"),
+    "my rival": ("url", "https://fintrackai-g9-fee-project.vercel.app/"),
+    "rival github": ("url", "https://github.com/chiragkhurana7777"),
+    "my rival github": ("url", "https://github.com/chiragkhurana7777"),
+    "chirag github": ("url", "https://github.com/chiragkhurana7777"),
     "gemini": ("url", "https://gemini.google.com"),
     "spotify": ("url", "https://open.spotify.com"),
     "gmail": ("url", "https://mail.google.com"),
@@ -99,6 +116,10 @@ _FAST_LAUNCH: dict[str, tuple[str, str]] = {
     "downloads": ("folder", str(Path.home() / "Downloads")),
     "documents": ("folder", str(Path.home() / "Documents")),
     "desktop": ("folder", str(Path.home() / "OneDrive" / "Documents" / "Desktop")),
+    "pictures": ("folder", str(Path.home() / "Pictures")),
+    "photos": ("folder", str(Path.home() / "Pictures")),
+    "music": ("folder", str(Path.home() / "Music")),
+    "videos": ("folder", str(Path.home() / "Videos")),
 }
 
 _LAUNCH_CACHE: dict[str, str] = {}
@@ -285,6 +306,11 @@ _RE_SLEEP = re.compile(
 _RE_LOCK = re.compile(
     r"(?:lock(?:\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|screen|system))?|(?:laptop|pc|screen)\s+lock(?:\s+kar(?:o| do)?)?)"
 )
+_RE_WHATSAPP_CHAT = re.compile(
+    r"^(?:open|show|go\s+to)\s+(?:chat\s+with\s+)?(.+?)(?:'s)?\s+(?:chat\s+)?(?:in|on)\s+whatsapp$"
+    r"|^whatsapp\s+(?:pe|par|mein|me|open)\s+(.+?)(?:\s+ka)?\s*(?:chat(?:\s+khol(?:o| de)?)?|khol(?:o| de))$",
+    re.I,
+)
 _RE_LANG_SWITCH = re.compile(
     r"(?:(?:speak|talk|reply|chat|respond|switch|change|set)(?:\s+(?:language|to))?(?:\s+(?:in|to))?\s+(hindi|english|hinglish)"
     r"|(hindi|english|hinglish)\s+(?:mode|language)"
@@ -338,6 +364,8 @@ _WIN_SHORTCUT_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?:open|show)\s+notifications?"), "notifications"),
     (re.compile(r"(?:open\s+)?clipboard(?:\s+history)?"), "clipboard_history"),
     (re.compile(r"(?:take\s+(?:a\s+)?)?screen\s*shot(?:\s+lo|\s+le(?:\s+lo)?)?|snip\s+screen"), "screenshot_snip"),
+    (re.compile(r"(?:take\s+(?:a\s+)?|full\s+|capture\s+)?(?:ss|full\s+screenshot)(?:\s+lo|\s+le(?:\s+lo)?)?"), "screenshot_clipboard"),
+    (re.compile(r"paste(?:\s+(?:ss|screenshot|it))?|(?:ss|screenshot)\s+paste(?:\s+kar(?:o| do)?)?"), "paste"),
     (re.compile(r"(?:open\s+)?run\s+dialog"), "run_dialog"),
     (re.compile(r"(?:open\s+)?(?:windows\s+search|search\s+pc)"), "windows_search"),
     (re.compile(r"(?:open\s+)?emoji(?:\s+picker)?"), "emoji_picker"),
@@ -416,6 +444,12 @@ class CommandParser:
         if norm in ("work", "work mode", "start work", "open work", "coding mode", "kaam shuru karo", "kaam karo"):
             return Command(intent="open_app", mode="action", query="vs code", raw=raw_text)
 
+        m_wa = _RE_WHATSAPP_CHAT.match(cleaned)
+        if m_wa:
+            who = (m_wa.group(1) or m_wa.group(2) or "").strip(" .!?")
+            if who:
+                return Command(intent="whatsapp_chat", mode="action", query=who, raw=raw_text)
+
         m_fast_hi = _RE_FAST_OPEN_HI.match(norm)
         if m_fast_hi:
             target = _clean_app_target(m_fast_hi.group(1))
@@ -478,8 +512,36 @@ class CommandParser:
             btn_kind = (m_uc.group(1) or "left").lower()
             tgt, idx = _parse_ui_target(m_uc.group(2))
             if tgt:
+                if tgt.lower() in ("photo", "picture", "pic", "selfie"):
+                    return Command(intent="camera_photo", mode="action", raw=raw_text)
                 act = "double_click" if btn_kind == "double" else ("right_click" if btn_kind == "right" else "click")
                 return Command(intent="mouse_ui_click", mode="action", query=tgt, raw=raw_text, extra={"action": act, "index": idx})
+
+        # -------------------------------------------------- 0b. Camera Photo & YouTube Channel / Subscribe
+        if re.fullmatch(r"(?:take\s+(?:a\s+)?|capture\s+|click\s+)?(?:photo|picture|pic|selfie)(?:\s+(?:khich(?:o| lo)|lo|le(?:\s+lo)?))?", norm):
+            return Command(intent="camera_photo", mode="action", raw=raw_text)
+
+        if re.fullmatch(r"(?:subscribe(?:\s+(?:them|this|the|channel|to\s+them|to\s+this))?|channel\s+subscribe(?:\s+kar(?:o| do)?)?)", norm):
+            return Command(intent="yt_subscribe", mode="action", raw=raw_text)
+
+        m_yt_sub = re.match(
+            r"^(?:open|launch)\s+(?:yt|youtube)\s+([a-z0-9_ .@-]{2,40}?)\s+(?:and\s+)?subscribe(?:\s+them|\s+channel)?$",
+            cleaned,
+            flags=re.I,
+        )
+        if m_yt_sub:
+            ch = m_yt_sub.group(1).strip()
+            return Command(intent="yt_channel", mode="action", query=ch, raw=raw_text, extra={"subscribe": True})
+
+        m_yt_ch = re.match(
+            r"^(?:open|launch)\s+(?:yt|youtube)\s+([a-z0-9_ .@-]{2,40})$",
+            cleaned,
+            flags=re.I,
+        )
+        if m_yt_ch:
+            ch = m_yt_ch.group(1).strip()
+            if ch.lower() not in ("tab", "app", "website", "site", "home"):
+                return Command(intent="yt_channel", mode="action", query=ch, raw=raw_text, extra={"subscribe": False})
         for rx, sc_name in _WIN_SHORTCUT_RULES:
             if rx.fullmatch(norm):
                 return Command(intent="win_shortcut", mode="action", query=sc_name, raw=raw_text)
@@ -590,7 +652,11 @@ class CommandParser:
         if m and len(m.group(1).strip()) >= 3:
             return Command(intent="memory_forget", mode="action", query=m.group(1).strip(" ."), raw=raw_text)
 
-        # -------------------------------------------------- 1. Volume
+        # -------------------------------------------------- 1. Volume & Mic Mute
+        if re.fullmatch(r"(?:mute\s+(?:the\s+)?mic(?:rophone)?|mic\s+(?:mute|off)(?:\s+kar(?:o| do)?)?)", norm):
+            return Command(intent="mute_mic", mode="state", enabled=True, raw=raw_text)
+        if re.fullmatch(r"(?:unmute\s+(?:the\s+)?mic(?:rophone)?|mic\s+(?:unmute|on)(?:\s+kar(?:o| do)?)?)", norm):
+            return Command(intent="mute_mic", mode="state", enabled=False, raw=raw_text)
         if re.search(r"\b(what(?:'s| is).*volume|current volume|volume kitna|kitna volume)\b", norm):
             return Command(intent="get_volume", mode="query", raw=raw_text)
         if re.fullmatch(r"(?:unmute|unmute volume|unmute sound|sound on|awaz chalu(?: kar(?:o| do)?)?)", norm):
@@ -794,6 +860,30 @@ class CommandParser:
             if _find_local_app_spec(target) is not None:
                 return Command(intent="open_app", mode="action", query=target, raw=raw_text)
 
+        # -------------------------------------------------- 10. Fast Scroll, Window Control & Web Search (Zero LLM)
+        if re.fullmatch(r"scroll\s+(down|up)(?:\s+(?:a\s+bit|more|page))?", norm):
+            dir_s = "up" if "up" in norm else "down"
+            return Command(intent="mouse_scroll", mode="action", query=dir_s, raw=raw_text)
+
+        m_win = re.fullmatch(r"(focus|switch\s+to|minimize|maximize|restore|close)\s+(?:the\s+)?(.+?)(?:\s+window|\s+app)?", norm)
+        if m_win:
+            act_w = m_win.group(1).split()[0]
+            tgt_w = m_win.group(2).strip()
+            if tgt_w not in ("tab", "this tab", "current tab", "anu", "yourself"):
+                return Command(intent="window_action", mode="action", query=tgt_w, raw=raw_text, extra={"action": act_w})
+
+        m_yt = re.match(r"^(?:search\s+(?:for\s+)?(.+?)\s+on\s+youtube|youtube\s+(?:pe|par|search)\s+(.+))$", cleaned, flags=re.I)
+        if m_yt:
+            q = (m_yt.group(1) or m_yt.group(2) or "").strip(" .!?")
+            if q:
+                return Command(intent="web_search", mode="action", query=q, raw=raw_text, extra={"site": "youtube"})
+
+        m_gg = re.match(r"^(?:search\s+(?:for\s+)?(.+?)(?:\s+on\s+google)?|google\s+(?:for\s+)?(.+))$", cleaned, flags=re.I)
+        if m_gg:
+            q = (m_gg.group(1) or m_gg.group(2) or "").strip(" .!?")
+            if q and not q.lower().startswith(("my memory", "memories", "spotify", "on spotify")):
+                return Command(intent="web_search", mode="action", query=q, raw=raw_text, extra={"site": "google"})
+
         return None
 
     @staticmethod
@@ -944,8 +1034,9 @@ def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = ""
 class CommandEngine:
     """Executes parsed deterministic commands immediately with state verification & telemetry."""
 
-    def __init__(self, default_browser: str = "brave"):
+    def __init__(self, default_browser: str = "brave", share_button_names: bool = True):
         self.default_browser = default_browser
+        self.share_button_names = share_button_names
 
     def route(self, text: str) -> Command | None:
         t0_req = new_request_id()
@@ -997,6 +1088,51 @@ class CommandEngine:
             from . import power
             ok, msg = power.run_win_shortcut(cmd.query)
             return ExecutionResult(ok, intent, msg, caption=msg, kind="completed" if ok else "error")
+
+        if intent == "camera_photo":
+            from . import mouse_engine, power
+            r = mouse_engine.click_ui_element("Take photo", cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok"):
+                r = mouse_engine.click_ui_element("Take Photo", cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok"):
+                power.run_win_shortcut("camera_shutter")
+            return ExecutionResult(True, intent, "Clicked photo.", data=r)
+
+        if intent == "yt_channel":
+            import time as _t
+            ch = cmd.query.strip().lstrip("@")
+            slug = ch.replace(" ", "")
+            url = f"https://www.youtube.com/@{slug}" if " " not in ch else f"https://www.youtube.com/results?search_query={ch.replace(' ', '+')}"
+            exe = _LAUNCH_CACHE.get(self.default_browser)
+            if exe:
+                subprocess.Popen([exe, url])
+            else:
+                from .tools.desktop import open_url_in_browser
+                open_url_in_browser(url, self.default_browser)
+            if (cmd.extra or {}).get("subscribe"):
+                _t.sleep(2.2)
+                from . import mouse_engine
+                sr = mouse_engine.click_ui_element("Subscribe", cancel_ev=cancel_ev, req_id=rid)
+                if sr.get("ok"):
+                    return ExecutionResult(True, intent, f"Opened YouTube @{slug} and subscribed.", data=sr)
+                return ExecutionResult(True, intent, f"Opened YouTube @{slug}. Click Subscribe on the page.", data=sr)
+            return ExecutionResult(True, intent, f"Opened YouTube @{slug}.")
+
+        if intent == "yt_subscribe":
+            from . import mouse_engine
+            r = mouse_engine.click_ui_element("Subscribe", cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Could not find Subscribe button."), kind="error", data=r)
+            return ExecutionResult(True, intent, "Subscribed!", data=r)
+
+        if intent == "whatsapp_chat":
+            from . import mouse_engine
+            share_names = bool((cmd.extra or {}).get("share_names", self.share_button_names))
+            r = mouse_engine.open_whatsapp_chat(cmd.query, share_names=share_names, cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", f"Could not open {cmd.query}'s WhatsApp chat."), kind="error", data=r)
+            who = r.get("contact", cmd.query)
+            return ExecutionResult(True, intent, f"Opened {who} chat in WhatsApp.", data=r)
 
         if intent == "set_language":
             return ExecutionResult(
@@ -1065,6 +1201,60 @@ class CommandEngine:
                 return ExecutionResult(False, intent, r.get("error", "Tab action failed."), kind="error", data=r)
             nice = cmd.query.replace("_", " ").title()
             return ExecutionResult(True, intent, f"Done: {nice}.", caption=f"{nice} ({r.get('browser', 'browser')})", data=r)
+
+        # --- Fast Scroll, Window Control & Web Search (Zero LLM)
+        if intent == "mouse_scroll":
+            from . import mouse_engine
+            r = mouse_engine.scroll(5, cmd.query or "down", cancel_ev=cancel_ev, req_id=rid)
+            return ExecutionResult(bool(r.get("ok")), intent, f"Scrolled {cmd.query}.", data=r)
+
+        if intent == "window_action":
+            act_w = (cmd.extra or {}).get("action", "focus")
+            from .tools import gui as _gui
+            hit = _gui._find_window(cmd.query)
+            if not hit:
+                return ExecutionResult(False, intent, f"No open window matching '{cmd.query}'.", kind="error")
+            hwnd, title = hit
+            import ctypes as _ct
+            u = _ct.windll.user32
+            if act_w in ("focus", "switch"):
+                _gui._force_foreground(hwnd)
+                return ExecutionResult(True, intent, f"Focused {title}.")
+            if act_w == "minimize":
+                u.ShowWindow(hwnd, _gui._SW_MINIMIZE)
+                return ExecutionResult(True, intent, f"Minimized {title}.")
+            if act_w == "maximize":
+                u.ShowWindow(hwnd, _gui._SW_MAXIMIZE)
+                return ExecutionResult(True, intent, f"Maximized {title}.")
+            if act_w == "restore":
+                u.ShowWindow(hwnd, _gui._SW_RESTORE)
+                return ExecutionResult(True, intent, f"Restored {title}.")
+            if act_w == "close":
+                u.PostMessageW(hwnd, _gui._WM_CLOSE, 0, 0)
+                return ExecutionResult(True, intent, f"Closed {title}.")
+
+        if intent == "web_search":
+            import urllib.parse as _up
+            site = (cmd.extra or {}).get("site", "google")
+            q_enc = _up.quote_plus(cmd.query)
+            url = (
+                f"https://www.youtube.com/results?search_query={q_enc}"
+                if site == "youtube"
+                else f"https://www.google.com/search?q={q_enc}"
+            )
+            exe = _LAUNCH_CACHE.get(self.default_browser)
+            if exe:
+                subprocess.Popen([exe, url])
+            else:
+                from .tools.desktop import open_url_in_browser
+                open_url_in_browser(url, self.default_browser)
+            return ExecutionResult(True, intent, f"Searching {site.title()} for {cmd.query}.")
+
+        if intent == "mute_mic":
+            return ExecutionResult(
+                True, intent, "Mic muted." if cmd.enabled else "Mic unmuted.",
+                kind="mute_mic", data={"muted": bool(cmd.enabled)},
+            )
 
         # --- TTS Speed Control (handled live by controller)
         if intent in ("set_speech_speed", "adjust_speech_speed"):

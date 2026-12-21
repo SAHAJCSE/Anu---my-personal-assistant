@@ -28,10 +28,10 @@ STOP_WORDS = {"bye", "goodbye", "exit", "quit", "stop listening", "band karo", "
 
 def denoise_audio(audio, noise_sample=None, sample_rate: int = SAMPLE_RATE,
                   strength: float = 1.25, floor_ratio: float = 0.14):
-    """Fast NumPy spectral noise cancellation + 80Hz high-pass filter.
+    """Fast NumPy spectral noise cancellation + voice-band (100Hz-7500Hz) filter.
 
-    Removes fan hum, AC rumble, and steady background hiss while preserving
-    speech clarity with a soft spectral floor (zero external dependencies).
+    Aggressively suppresses fan hum, AC rumble, and steady background noise while
+    keeping human voice crisp and clear (zero external dependencies).
     """
     import numpy as np
     x = np.asarray(audio, dtype="float32")
@@ -74,9 +74,9 @@ def denoise_audio(audio, noise_sample=None, sample_rate: int = SAMPLE_RATE,
         quiet_idx = np.argsort(frame_energy)[:k]
         noise_mag = np.mean(mag[quiet_idx], axis=0)
 
-    # Attenuate low-frequency rumble below 80 Hz
+    # Voice-band filter: attenuate low-frequency rumble (<100 Hz) & high-freq hiss (>7500 Hz)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / max(8000, int(sample_rate)))
-    hp_mask = np.where(freqs < 80.0, 0.15, 1.0).astype("float32")
+    hp_mask = np.where(freqs < 100.0, 0.08, np.where(freqs > 7500.0, 0.25, 1.0)).astype("float32")
 
     # Soft Wiener-style spectral subtraction
     clean_mag = np.maximum(mag - strength * noise_mag[None, :], floor_ratio * mag) * hp_mask[None, :]
@@ -149,7 +149,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
     block_sec = 0.032  # ~31 Hz real-time updates for crisp bar sync
     block = int(sr * block_sec)
     preroll = collections.deque(maxlen=15)  # ~0.48s pre-roll so first word is never clipped
-    noise_chunks = collections.deque(maxlen=12)
+    noise_chunks = collections.deque(maxlen=16)
     level_tracker = AudioLevelTracker(bars=28, sample_rate=sr) if on_level else None
     chunks = []
     ambient = []
@@ -188,10 +188,10 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 noise_chunks.append(mono)
                 if len(ambient) == 3:
                     floor = float(np.median(ambient))
-                    adaptive_thresh = max(0.0012, min(0.012, floor * 1.65))
+                    adaptive_thresh = max(0.0020, min(0.015, floor * 1.9))
                 continue
 
-            cur_thresh = adaptive_thresh if adaptive_thresh is not None else 0.0035
+            cur_thresh = adaptive_thresh if adaptive_thresh is not None else 0.0040
             is_loud = rms > cur_thresh
 
             if not started:
@@ -200,7 +200,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                     noise_chunks.append(mono)
                 if is_loud:
                     active_streak += 1
-                    if active_streak >= 2 or rms > cur_thresh * 1.6:
+                    if active_streak >= 3 or rms > cur_thresh * 1.8:
                         started = True
                         chunks.extend(preroll)
                         active_frames = active_streak
@@ -752,8 +752,8 @@ class Listener:
             vad_filter=False,
             beam_size=2,
             best_of=1,
-            no_speech_threshold=0.65,
-            log_prob_threshold=-1.0,
+            no_speech_threshold=0.75,
+            log_prob_threshold=-1.2,
             condition_on_previous_text=False,
         )
         text = " ".join(s.text.strip() for s in segs).strip()

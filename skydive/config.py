@@ -76,6 +76,9 @@ class Settings:
     # Mistral (free Experiment tier)
     mistral_api_key: str = field(default_factory=lambda: os.getenv("MISTRAL_API_KEY", ""))
     mistral_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_MISTRAL_MODEL", "mistral-small-latest"))
+    # Ollama (100% local)
+    ollama_base_url: str = field(default_factory=lambda: os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"))
+    ollama_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_OLLAMA_MODEL", "qwen3.5:4b"))
     # Custom OpenAI-compatible
     custom_api_key: str = field(default_factory=lambda: os.getenv("CUSTOM_API_KEY", ""))
     custom_base_url: str = field(default_factory=lambda: os.getenv("CUSTOM_BASE_URL", ""))
@@ -112,8 +115,12 @@ class Settings:
     approvals: str = field(default_factory=lambda: os.getenv("SKYDIVE_APPROVALS", "off").lower())
     language: str = field(default_factory=lambda: os.getenv("SKYDIVE_LANGUAGE", "hinglish").lower())
     default_browser: str = field(default_factory=lambda: os.getenv("SKYDIVE_DEFAULT_BROWSER", "brave").lower())
+    redis_url: str = field(default_factory=lambda: os.getenv("SKYDIVE_REDIS_URL") or os.getenv("REDIS_URL", ""))
+    sentry_dsn: str = field(default_factory=lambda: os.getenv("SENTRY_DSN", ""))
 
     def get_api_key(self, provider: str) -> str:
+        if provider.lower() == "ollama":
+            return "ollama"
         return getattr(self, f"{provider.lower()}_api_key", "") or ""
 
     def set_api_key(self, provider: str, value: str, persist: bool = True) -> None:

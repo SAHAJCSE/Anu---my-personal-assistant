@@ -15,13 +15,14 @@ from skydive.voice import Speaker
 
 def test_voice_presets_are_verified_no_fake_helium_voices():
     ids = [vid for _, vid, _, _ in VOICE_PRESETS]
-    assert len(ids) == 15
+    assert len(ids) == 16
     assert not any("helium" in v.lower() for v in ids)
     assert "gemini:Aoede" in ids
     assert "gemini:Kore" in ids
     assert "gemini:Zephyr" in ids
     assert "gemini:Vindemiatrix" in ids
     assert "hi-IN-SwaraNeural" in ids
+    assert "hi-IN-AnanyaNeural" in ids
     assert "en-IN-NeerjaExpressiveNeural" in ids
     assert "en-US-AvaMultilingualNeural" in ids
     assert "en-US-EmmaMultilingualNeural" in ids

@@ -23,6 +23,7 @@ from .providers import FREE_PROVIDERS
 from .tools.desktop import open_url_in_browser
 from .ui_widgets import (
     OrbCanvas,
+    RoundedButton,
     SpinnerCanvas,
     ToggleSwitch,
     WaveformCanvas,
@@ -36,27 +37,37 @@ from .ui_widgets import (
 # Transparent chroma key for true rounded glass corners on Windows
 CHROMA = "#010203"
 
-# Theme palettes (crisp white surface + dark blue ink)
+# Theme palettes (Borderless White Mac Dynamic Island + crisp dark slate ink)
 THEMES = {
-    "blue": {"accent": "#1d4ed8", "glow": "#8cb1e8", "dot_alt": "#2563eb"},
-    "purple": {"accent": "#4f46e5", "glow": "#a5b4fc", "dot_alt": "#6366f1"},
-    "pink": {"accent": "#be185d", "glow": "#f3a8c8", "dot_alt": "#db2777"},
+    "blue": {"accent": "#2563eb", "glow": "", "dot_alt": "#3b82f6"},
+    "purple": {"accent": "#6366f1", "glow": "", "dot_alt": "#818cf8"},
+    "pink": {"accent": "#ec4899", "glow": "", "dot_alt": "#f472b6"},
 }
 
-PILL_BG = "#f8fbff"
-PILL_INNER = "#eaf1fb"
-PILL_LINE = "#c4d6ef"
-CAPTION_BG = "#f8fbff"
-SET_BG = "#f8fbff"
-SET_SIDE = "#eff5fd"
-SET_CARD = "#ebf2fc"
-SET_ACTIVE = "#d9e8fb"
-TEXT = "#0b224a"
-SUB = "#2c4c7e"
-MUTED = "#5e7ca8"
+PILL_BG = "#ffffff"
+PILL_INNER = "#f1f5f9"
+PILL_LINE = "#f1f5f9"
+CAPTION_BG = "#ffffff"
+SET_BG = "#ffffff"
+SET_SIDE = "#f8fafc"
+SET_CARD = "#f1f5f9"
+SET_ACTIVE = "#e2e8f0"
+TEXT = "#0f172a"
+SUB = "#475569"
+MUTED = "#94a3b8"
 GREEN = "#16a34a"
 RED = "#dc2626"
 PLACEHOLDER = "Ask Anu anything..."
+
+ISLAND_SIZES = {
+    "idle": (432, 50),
+    "listening": (458, 54),
+    "understanding": (424, 50),
+    "working": (448, 52),
+    "completed": (448, 52),
+    "error": (458, 54),
+    "music": (476, 56),
+}
 
 
 def _dpi_aware() -> None:
@@ -92,6 +103,10 @@ class AnuFloatingUI:
         self._hl_idx = 0
         self._hl_step_ms = 280
         self._full_reply_text = ""
+        self._last_user_speech = ""
+        self._last_partial_norm = ""
+        self._esc_listener = None
+        self._last_esc_ts = 0.0
 
         # Palette tokens
         self.accent = THEMES["blue"]["accent"]
@@ -112,10 +127,11 @@ class AnuFloatingUI:
         except Exception:
             pass
 
-        self.pill_w, self.pill_h = 468, 60
+        self.pill_w, self.pill_h = ISLAND_SIZES["idle"]
+        self._morph_timer: str | None = None
         sw = self.root.winfo_screenwidth()
         x = max(8, (sw - self.pill_w) // 2)
-        self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+18")
+        self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+10")
 
         self._build_pill()
         self._build_caption_window()
@@ -129,7 +145,6 @@ class AnuFloatingUI:
         self.ctrl.start()
 
         self.root.after(30, self._drain_events)
-        self.root.after(80, self._animate)
         self.root.after(1200, self._keep_on_top)
         self.root.after(120000, self._periodic_trim)
 
@@ -144,16 +159,16 @@ class AnuFloatingUI:
 
         # Left header: Anu logo + online status dot + subtle divider (persistent across states)
         self.logo_cv = tk.Canvas(
-            self.pill_canvas, width=32, height=32, bg=PILL_BG, highlightthickness=0, cursor="hand2"
+            self.pill_canvas, width=30, height=30, bg=PILL_BG, highlightthickness=0, cursor="hand2"
         )
-        draw_anu_logo(self.logo_cv, 16, 16, s=11, fg=TEXT)
-        self.pill_canvas.create_window(34, 30, window=self.logo_cv)
+        draw_anu_logo(self.logo_cv, 15, 15, s=10.5, fg=TEXT)
+        self._logo_win_id = self.pill_canvas.create_window(30, self.pill_h // 2, window=self.logo_cv)
 
         self.status_dot_cv = tk.Canvas(self.pill_canvas, width=10, height=10, bg=PILL_BG, highlightthickness=0)
         self.status_dot_id = self.status_dot_cv.create_oval(1, 1, 9, 9, fill=GREEN, outline="")
-        self.pill_canvas.create_window(60, 30, window=self.status_dot_cv)
+        self._dot_win_id = self.pill_canvas.create_window(54, self.pill_h // 2, window=self.status_dot_cv)
 
-        self.pill_canvas.create_line(75, 16, 75, 44, fill=PILL_LINE, width=1)
+        self._div_line_id = self.pill_canvas.create_line(68, 13, 68, self.pill_h - 13, fill=PILL_LINE, width=1)
 
         # Logo double-click -> open Settings; single-drag -> move pill
         for w in (self.logo_cv, self.status_dot_cv, self.pill_canvas):
@@ -162,20 +177,70 @@ class AnuFloatingUI:
         self.logo_cv.bind("<Double-Button-1>", lambda _e: self.toggle_settings())
 
         # Dynamic state container inside the pill (right of divider)
-        self.body = tk.Frame(self.pill_canvas, bg=PILL_BG, width=374, height=44)
+        body_w = self.pill_w - 88
+        body_h = self.pill_h - 12
+        self.body = tk.Frame(self.pill_canvas, bg=PILL_BG, width=body_w, height=body_h)
         self.body.pack_propagate(False)
-        self.pill_canvas.create_window(268, 30, window=self.body, width=374, height=44)
+        self._body_win_id = self.pill_canvas.create_window(
+            78 + body_w // 2, self.pill_h // 2, window=self.body, width=body_w, height=body_h
+        )
 
         self._build_state_frames()
 
     def _draw_pill_bg(self) -> None:
         self.pill_canvas.delete("pill_bg")
-        # Crisp true-arc rounded pill border; CHROMA fill lets native Acrylic blur show through ONLY the background.
-        draw_round_rect(self.pill_canvas, 1, 1, self.pill_w - 1, self.pill_h - 1, r=29,
-                        fill=CHROMA, outline=self.glow, width=2, tags="pill_bg")
-        draw_round_rect(self.pill_canvas, 4, 3, self.pill_w - 4, self.pill_h - 3, r=26,
-                        fill="", outline="#dce8f8", width=1, tags="pill_bg")
+        r = max(18, (self.pill_h - 2) // 2)
+        draw_round_rect(self.pill_canvas, 1, 1, self.pill_w - 1, self.pill_h - 1, r=r,
+                        fill=PILL_BG, outline="", width=0, tags="pill_bg")
         self.pill_canvas.tag_lower("pill_bg")
+
+    def _morph_pill(self, target_w: int, target_h: int) -> None:
+        if self._morph_timer:
+            try:
+                self.root.after_cancel(self._morph_timer)
+            except Exception:
+                pass
+            self._morph_timer = None
+        if self.pill_w == target_w and self.pill_h == target_h:
+            return
+        self._morph_step(target_w, target_h, step=0, total=6)
+
+    def _morph_step(self, target_w: int, target_h: int, step: int, total: int) -> None:
+        self._morph_timer = None
+        if self.ctrl._closing:
+            return
+        if step >= total:
+            nw, nh = target_w, target_h
+        else:
+            nw = int(round(self.pill_w + (target_w - self.pill_w) * 0.42))
+            nh = int(round(self.pill_h + (target_h - self.pill_h) * 0.42))
+        old_w = self.pill_w
+        self.pill_w, self.pill_h = nw, nh
+        self.pill_canvas.configure(width=nw, height=nh)
+        cy = nh // 2
+        self.pill_canvas.coords(self._logo_win_id, 30, cy)
+        self.pill_canvas.coords(self._dot_win_id, 54, cy)
+        self.pill_canvas.coords(self._div_line_id, 68, 12, 68, nh - 12)
+        body_w = nw - 88
+        body_h = nh - 12
+        self.body.configure(width=body_w, height=body_h)
+        self.pill_canvas.itemconfigure(self._body_win_id, width=body_w, height=body_h)
+        self.pill_canvas.coords(self._body_win_id, 78 + body_w // 2, cy)
+        self._draw_pill_bg()
+
+        try:
+            sw = self.root.winfo_screenwidth()
+            cur_x = self.root.winfo_x()
+            cur_y = self.root.winfo_y()
+            nx = max(8, min(sw - nw - 8, cur_x - (nw - old_w) // 2))
+            self.root.geometry(f"{nw}x{nh}+{nx}+{cur_y}")
+            if self.cap_win.winfo_viewable():
+                self._position_caption(self.cap_win.winfo_width(), self.cap_win.winfo_height())
+        except Exception:
+            pass
+
+        if nw != target_w or nh != target_h:
+            self._morph_timer = self.root.after(16, lambda: self._morph_step(target_w, target_h, step + 1, total))
 
     def _build_state_frames(self) -> None:
         self.state_frames: dict[str, tk.Frame] = {}
@@ -187,14 +252,14 @@ class AnuFloatingUI:
         mic_btn = self._circle_btn(f_idle, kind="mic", cmd=self._on_mic_click, bg=PILL_INNER)
         mic_btn.pack(side="left", padx=(2, 8))
 
-        inp_cv = tk.Canvas(f_idle, width=278, height=36, bg=PILL_BG, highlightthickness=0)
-        draw_round_rect(inp_cv, 1, 1, 277, 35, r=17, fill=PILL_INNER, outline=PILL_LINE, width=1)
+        inp_cv = tk.Canvas(f_idle, width=250, height=34, bg=PILL_BG, highlightthickness=0)
+        draw_round_rect(inp_cv, 1, 1, 249, 33, r=16, fill=PILL_INNER, outline="", width=0)
         self.entry_var = tk.StringVar(value=PLACEHOLDER)
         self.entry = tk.Entry(
             inp_cv, textvariable=self.entry_var, bg=PILL_INNER, fg=MUTED,
             insertbackground=self.accent, relief="flat", font=("Segoe UI", 10), bd=0
         )
-        inp_cv.create_window(139, 18, window=self.entry, width=248, height=24)
+        inp_cv.create_window(125, 17, window=self.entry, width=224, height=22)
         inp_cv.pack(side="left", padx=(0, 8))
 
         self.entry.bind("<FocusIn>", self._clear_placeholder)
@@ -208,13 +273,13 @@ class AnuFloatingUI:
         f_listen = tk.Frame(self.body, bg=PILL_BG)
         self.state_frames["listening"] = f_listen
 
-        self.listen_mic = self._circle_btn(f_listen, kind="mic", cmd=self.ctrl.cancel, bg="#dceaff", ring=self.accent)
+        self.listen_mic = self._circle_btn(f_listen, kind="mic", cmd=self.ctrl.cancel, bg="#dbeafe", ring=self.accent)
         self.listen_mic.pack(side="left", padx=(2, 10))
 
-        self.mic_wave = WaveformCanvas(f_listen, width=246, height=32, bars=28, bg=PILL_BG, color="#163b7a", accent=self.accent)
+        self.mic_wave = WaveformCanvas(f_listen, width=246, height=32, bars=28, bg=PILL_BG, color="#1e293b", accent=self.accent)
         self.mic_wave.pack(side="left", padx=(0, 10))
 
-        self._esc_pill(f_listen, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+        self._esc_pill(f_listen, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 3. UNDERSTANDING: subtle orb animation + label + Esc
         f_think = tk.Frame(self.body, bg=PILL_BG)
@@ -224,13 +289,13 @@ class AnuFloatingUI:
         self.think_orb.pack(side="left", padx=(6, 12))
 
         tk.Label(f_think, text="Understanding...", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 10)).pack(side="left")
-        self._esc_pill(f_think, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+        self._esc_pill(f_think, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 4. WORKING: spinning circular indicator + action title/detail + Esc
         f_work = tk.Frame(self.body, bg=PILL_BG)
         self.state_frames["working"] = f_work
 
-        self.spinner = SpinnerCanvas(f_work, size=34, bg=PILL_BG, track="#d2e2f7", arc=self.accent)
+        self.spinner = SpinnerCanvas(f_work, size=34, bg=PILL_BG, track="#e2e8f0", arc=self.accent)
         self.spinner.pack(side="left", padx=(6, 12))
 
         wcol = tk.Frame(f_work, bg=PILL_BG)
@@ -239,7 +304,7 @@ class AnuFloatingUI:
         self.work_sub = tk.Label(wcol, text="Processing...", fg=SUB, bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
         self.work_sub.pack(fill="x")
 
-        self._esc_pill(f_work, self.ctrl.cancel).pack(side="right", padx=(0, 4))
+        self._esc_pill(f_work, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 5. COMPLETED: green check + Done! + concise summary + close
         f_done = tk.Frame(self.body, bg=PILL_BG)
@@ -271,14 +336,14 @@ class AnuFloatingUI:
         ecol = tk.Frame(f_err, bg=PILL_BG)
         ecol.pack(side="left", fill="x", expand=True)
         tk.Label(ecol, text="Something went wrong", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 9), anchor="w").pack(fill="x")
-        self.err_sub = tk.Label(ecol, text="", fg="#b91c1c", bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
+        self.err_sub = tk.Label(ecol, text="", fg="#dc2626", bg=PILL_BG, font=("Segoe UI", 8), anchor="w")
         self.err_sub.pack(fill="x")
 
         self._icon_close(f_err, lambda: self._render_state("idle")).pack(side="right", padx=(2, 4))
-        retry_btn = tk.Button(
+        retry_btn = RoundedButton(
             f_err, text="Retry", command=self.ctrl.retry_last,
-            bg=PILL_INNER, fg=TEXT, activebackground=SET_ACTIVE, activeforeground=TEXT,
-            relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=4, cursor="hand2", bd=0
+            bg=PILL_INNER, hover_bg=SET_ACTIVE, active_bg="#cbd5e1", fg=TEXT,
+            border=PILL_INNER, parent_bg=PILL_BG, radius=12, padx=10, pady=2, width=54, height=26
         )
         retry_btn.pack(side="right", padx=2)
 
@@ -298,18 +363,18 @@ class AnuFloatingUI:
         self._music_btn(f_music, "⏮", lambda: self.ctrl.media_action("previous")).pack(side="left", padx=2)
         self.play_btn = tk.Button(
             f_music, text="⏸", command=lambda: self.ctrl.media_action("play_pause"),
-            bg=PILL_BG, fg=TEXT, activebackground=PILL_INNER, activeforeground=TEXT,
+            bg=PILL_INNER, fg=TEXT, activebackground=SET_ACTIVE, activeforeground=TEXT,
             relief="flat", font=("Segoe UI", 11), width=3, cursor="hand2", bd=0,
-            highlightbackground=PILL_LINE, highlightthickness=1
+            highlightthickness=0
         )
         self.play_btn.pack(side="left", padx=3, ipady=1)
         self._music_btn(f_music, "⏭", lambda: self.ctrl.media_action("next")).pack(side="left", padx=2)
         self._music_btn(f_music, "🔊", lambda: self.ctrl.media_action("mute")).pack(side="left", padx=(6, 2))
         self._music_btn(f_music, "▾", lambda: self._render_state("idle")).pack(side="right", padx=(0, 4))
 
-    def _circle_btn(self, parent, kind: str, cmd, bg: str = PILL_INNER, ring: str = PILL_LINE) -> tk.Canvas:
+    def _circle_btn(self, parent, kind: str, cmd, bg: str = PILL_INNER, ring: str = "") -> tk.Canvas:
         cv = tk.Canvas(parent, width=36, height=36, bg=PILL_BG, highlightthickness=0, cursor="hand2")
-        cv.create_oval(2, 2, 34, 34, fill=bg, outline=ring, width=1.5)
+        oval_id = cv.create_oval(2, 2, 34, 34, fill=bg, outline=ring, width=1.5 if ring else 0)
         if kind == "mic":
             cv.create_oval(14.5, 9.5, 21.5, 20.5, outline=TEXT, width=1.8)
             cv.create_arc(12, 13, 24, 24, start=180, extent=180, style="arc", outline=TEXT, width=1.8)
@@ -317,13 +382,17 @@ class AnuFloatingUI:
             cv.create_line(14.5, 27, 21.5, 27, fill=TEXT, width=1.8)
         else:
             cv.create_polygon(11, 18, 25, 11, 20, 26, 17, 19.5, fill=TEXT, outline="")
+        cv.bind("<Enter>", lambda _e: cv.itemconfigure(oval_id, fill=SET_ACTIVE, outline=""))
+        cv.bind("<Leave>", lambda _e: cv.itemconfigure(oval_id, fill=bg, outline=ring))
         cv.bind("<Button-1>", lambda _e: cmd())
         return cv
 
     def _esc_pill(self, parent, cmd) -> tk.Canvas:
         cv = tk.Canvas(parent, width=42, height=28, bg=PILL_BG, highlightthickness=0, cursor="hand2")
-        draw_round_rect(cv, 1, 1, 41, 27, r=12, fill=PILL_INNER, outline=PILL_LINE, width=1)
+        bg_id = draw_round_rect(cv, 1, 1, 41, 27, r=12, fill=PILL_INNER, outline="", width=0)
         cv.create_text(21, 14, text="Esc", fill=TEXT, font=("Segoe UI Semibold", 8))
+        cv.bind("<Enter>", lambda _e: cv.itemconfigure(bg_id, fill=SET_ACTIVE, outline=""))
+        cv.bind("<Leave>", lambda _e: cv.itemconfigure(bg_id, fill=PILL_INNER, outline=""))
         cv.bind("<Button-1>", lambda _e: cmd())
         return cv
 
@@ -370,27 +439,52 @@ class AnuFloatingUI:
             cursor="hand2", state="disabled", width=36, height=1, spacing2=3,
         )
         self.cap_text.pack(side="left", fill="both", expand=True)
-        self.cap_text.tag_config("unread", foreground="#5f7aa6", font=("Segoe UI", 10))
+        self.cap_text.tag_config("unread", foreground="#64748b", font=("Segoe UI", 10))
         self.cap_text.tag_config("read", foreground=TEXT, font=("Segoe UI", 10))
-        self.cap_text.tag_config("partial", foreground="#4a6b9e", font=("Segoe UI", 10, "italic"))
-        self.cap_text.tag_config("active", background="#cfe3ff", foreground=TEXT, font=("Segoe UI Semibold", 10))
+        self.cap_text.tag_config("partial", foreground="#2563eb", font=("Segoe UI", 10, "italic"))
+        self.cap_text.tag_config("active", background="#dbeafe", foreground=TEXT, font=("Segoe UI Semibold", 10))
+        self.cap_text.tag_config("speaker_you", foreground="#2563eb", font=("Segoe UI Semibold", 9))
+        self.cap_text.tag_config("speaker_anu", foreground="#059669", font=("Segoe UI Semibold", 9))
 
         for w in (self.cap_win, self.cap_card, self.cap_text, self.cap_dot_cv):
             w.bind("<Button-1>", lambda _e: self._dismiss_caption())
 
         # Compact music waveform floating below pill in MUSIC state
-        self.music_wave = WaveformCanvas(self.cap_win, width=160, height=22, bars=24, bg=CAPTION_BG, color="#163b7a", accent=self.accent)
+        self.music_wave = WaveformCanvas(self.cap_win, width=160, height=22, bars=24, bg=CAPTION_BG, color="#1e293b", accent=self.accent)
 
         # Inline gate confirmation frame (shown only when Approvals = Ask)
         self.gate_frame = tk.Frame(self.cap_win, bg=CAPTION_BG)
         self.gate_lbl = tk.Label(self.gate_frame, text="", fg=TEXT, bg=CAPTION_BG, font=("Segoe UI", 8), wraplength=240, justify="left")
         self.gate_lbl.pack(side="left", padx=(10, 8), pady=6)
-        tk.Button(self.gate_frame, text="Deny", command=lambda: self._answer_gate("n"),
-                  bg=SET_CARD, fg="#b91c1c", relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2").pack(side="right", padx=(2, 8), pady=5)
-        self.gate_always = tk.Button(self.gate_frame, text="Always", command=lambda: self._answer_gate("a"),
-                                     bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2")
-        tk.Button(self.gate_frame, text="Allow", command=lambda: self._answer_gate("y"),
-                  bg=self.accent, fg="#ffffff", relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=2, cursor="hand2").pack(side="right", padx=2, pady=5)
+        RoundedButton(
+            self.gate_frame, text="Deny", command=lambda: self._answer_gate("n"),
+            bg=SET_CARD, hover_bg="#fee2e2", active_bg="#fecaca", fg="#dc2626",
+            border=SET_CARD, parent_bg=CAPTION_BG, radius=11, padx=8, pady=2, width=54, height=24
+        ).pack(side="right", padx=(2, 8), pady=5)
+        self.gate_always = RoundedButton(
+            self.gate_frame, text="Always", command=lambda: self._answer_gate("a"),
+            bg=SET_CARD, hover_bg=SET_ACTIVE, active_bg="#cbd5e1", fg=TEXT,
+            border=SET_CARD, parent_bg=CAPTION_BG, radius=11, padx=8, pady=2, width=62, height=24
+        )
+        RoundedButton(
+            self.gate_frame, text="Allow", command=lambda: self._answer_gate("y"),
+            bg=self.accent, hover_bg="#1d4ed8", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=CAPTION_BG, radius=11, padx=10, pady=2, width=58, height=24
+        ).pack(side="right", padx=2, pady=5)
+
+        # Microphone permission recovery banner (shown only when mic access is denied)
+        self.mic_perm_frame = tk.Frame(self.cap_win, bg=CAPTION_BG)
+        self.mic_perm_lbl = tk.Label(
+            self.mic_perm_frame, text="", fg="#dc2626", bg=CAPTION_BG,
+            font=("Segoe UI", 8), wraplength=290, justify="left"
+        )
+        self.mic_perm_lbl.pack(side="left", padx=(10, 8), pady=6)
+        RoundedButton(
+            self.mic_perm_frame, text="Mic Settings",
+            command=lambda: open_url_in_browser("ms-settings:privacy-microphone", "edge") if False else self._open_win_mic_settings(),
+            bg=self.accent, hover_bg="#1d4ed8", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=CAPTION_BG, radius=11, padx=10, pady=2, width=92, height=24
+        ).pack(side="right", padx=(2, 8), pady=5)
 
         self.cap_win.withdraw()
 
@@ -414,15 +508,17 @@ class AnuFloatingUI:
         cur = self._full_reply_text or self._caption_text or chunk_text
         if chunk_text and chunk_text not in cur:
             cur = (cur + " " + chunk_text).strip() if self._full_reply_text else chunk_text
-        self._show_caption(cur, dot_color=self.accent, highlight_mode=True)
+        self._show_caption(cur, dot_color=self.accent, highlight_mode=True, speaker="Anu")
 
         # Find exact word ranges inside displayed caption matching this chunk
         words = list(re.finditer(r"\S+", chunk_text))
         if not words:
             return
+        prefix_len = len(f"You: {self._last_user_speech}\nAnu: ") if self._last_user_speech else len("Anu: ")
         base_pos = cur.lower().find(chunk_text.strip()[:24].lower())
         if base_pos < 0:
             base_pos = 0
+        base_pos += prefix_len
         self._hl_words = [(base_pos + m.start(), base_pos + m.end()) for m in words]
         self._hl_idx = 0
         self._hl_step_ms = max(140, int((duration * 1000) / max(1, len(self._hl_words))))
@@ -445,18 +541,41 @@ class AnuFloatingUI:
         self._hl_idx += 1
         self._hl_timer = self.root.after(self._hl_step_ms, self._step_word_highlight)
 
-    def _show_caption(self, text: str, dot_color: str = "", highlight_mode: bool = False, tag: str = "") -> None:
+    def _open_win_mic_settings(self) -> None:
+        import os
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile("ms-settings:privacy-microphone")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _show_mic_permission_banner(self, detail: str) -> None:
+        self._stop_highlight()
+        self.cap_card.pack_forget()
+        self.music_wave.pack_forget()
+        self.gate_frame.pack_forget()
+        self.mic_perm_lbl.configure(text=detail)
+        self.mic_perm_frame.pack(fill="both", expand=True)
+        self.cap_win.update_idletasks()
+        w = max(360, min(520, self.mic_perm_frame.winfo_reqwidth() + 12))
+        h = max(44, self.mic_perm_frame.winfo_reqheight() + 4)
+        self._position_caption(w, h)
+        self.cap_win.deiconify()
+
+    def _show_caption(self, text: str, dot_color: str = "", highlight_mode: bool = False,
+                      tag: str = "", speaker: str = "") -> None:
         if self._gate_active:
             return
         text = (text or "").strip()
         if not text:
             return
-        if not highlight_mode and not tag and text == self._caption_text and dot_color == self._caption_dot and self.cap_win.winfo_viewable():
+        if not highlight_mode and not tag and not speaker and text == self._caption_text and dot_color == self._caption_dot and self.cap_win.winfo_viewable():
             return
         self._caption_text = text
         self._caption_dot = dot_color
         self.music_wave.pack_forget()
         self.gate_frame.pack_forget()
+        self.mic_perm_frame.pack_forget()
         self.cap_card.pack(fill="both", expand=True)
 
         if dot_color:
@@ -465,23 +584,39 @@ class AnuFloatingUI:
         else:
             self.cap_dot_cv.pack_forget()
 
-        # Auto-grow width (chars) and height (wrapped lines) with text length
-        chars_w = max(24, min(56, len(text) + 2))
+        # Conversational context: show "You: <speech>" above "Anu: <reply>" when both exist
+        display_lines: list[tuple[str, str]] = []
+        if speaker == "You":
+            display_lines.append(("You: ", "speaker_you"))
+            display_lines.append((text, tag or "read"))
+        elif speaker == "Anu":
+            if self._last_user_speech:
+                display_lines.append(("You: ", "speaker_you"))
+                display_lines.append((self._last_user_speech + "\n", "read"))
+            display_lines.append(("Anu: ", "speaker_anu"))
+            display_lines.append((text, tag or ("unread" if highlight_mode else "read")))
+        else:
+            display_lines.append((text, tag or ("unread" if highlight_mode else "read")))
+
+        full_display = "".join(seg for seg, _ in display_lines)
+
+        # Auto-grow width (chars) and height (wrapped lines) dynamically with content length
+        max_line_len = max((len(ln) for ln in full_display.splitlines()), default=len(full_display))
+        chars_w = max(20, min(64, max_line_len + 2))
         import math as _m
-        est_lines = max(1, min(9, sum(max(1, _m.ceil(len(line) / max(1, chars_w - 4))) for line in text.splitlines())))
+        est_lines = max(1, min(10, sum(max(1, _m.ceil(len(line) / max(1, chars_w - 3))) for line in full_display.splitlines())))
 
         self.cap_text.configure(state="normal", width=chars_w, height=est_lines)
         self.cap_text.delete("1.0", "end")
-        use_tag = tag or ("unread" if highlight_mode else "read")
-        self.cap_text.insert("1.0", text, use_tag)
+        for seg, seg_tag in display_lines:
+            self.cap_text.insert("end", seg, seg_tag)
         self.cap_text.configure(state="disabled")
 
-        w = max(220, min(520, chars_w * 8 + (46 if dot_color else 30)))
-        h = max(38, min(260, est_lines * 23 + 18))
+        w = max(190, min(580, chars_w * 8 + (46 if dot_color else 30)))
+        h = max(36, min(280, est_lines * 23 + 18))
         self._position_caption(w, h)
-        self.cap_win.deiconify()
-        apply_smooth_window(self.cap_win, self.glow)
-        apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=0xBA)
+        if not self.cap_win.winfo_viewable():
+            self.cap_win.deiconify()
 
     def _show_music_wave(self) -> None:
         if self._gate_active:
@@ -530,6 +665,8 @@ class AnuFloatingUI:
             self._done_timer = None
 
         self.state = state
+        tw, th = ISLAND_SIZES.get(state, ISLAND_SIZES["idle"])
+        self._morph_pill(tw, th)
         for f in self.state_frames.values():
             f.pack_forget()
         self.state_frames[state].pack(fill="both", expand=True)
@@ -550,20 +687,30 @@ class AnuFloatingUI:
             if not self._gate_active:
                 self.cap_win.withdraw()
         elif state == "listening":
-            self._show_caption(caption or self.ctrl.listen_caption())
+            # Clear stale captions when a new listening session begins; show nothing until real speech arrives.
+            self._stop_highlight()
+            self._caption_text = ""
+            self._last_user_speech = ""
+            self._last_partial_norm = ""
+            self._full_reply_text = ""
+            if caption and caption.strip():
+                self._show_caption(caption.strip(), dot_color=GREEN)
+            elif not self._gate_active:
+                self.cap_win.withdraw()
         elif state == "understanding":
-            if caption != "__keep__":
-                self._show_caption(caption or "Understanding your request...")
+            if caption and caption != "__keep__":
+                self._show_caption(caption)
         elif state == "working":
             self.work_sub.configure(text=(sub or "Working...") if caption != "__keep__" else "Working...")
-            if caption != "__keep__":
-                self._show_caption(caption or sub or "Working...", dot_color=self.accent)
+            if caption and caption != "__keep__":
+                self._show_caption(caption, dot_color=self.accent)
         elif state == "completed":
-            full = sub or "Your request is completed."
+            full = (sub or "").strip()
             self._full_reply_text = full
-            self.done_sub.configure(text=full[:46] + ("..." if len(full) > 46 else ""))
-            self._show_caption(full, dot_color=GREEN, highlight_mode=bool(self._hl_timer))
-            hold_ms = min(22000, max(10000, 7000 + len(full) * 55))
+            self.done_sub.configure(text=(full[:46] + ("..." if len(full) > 46 else "")) or "Done")
+            if full:
+                self._show_caption(full, dot_color=GREEN, highlight_mode=bool(self._hl_timer), speaker="Anu")
+            hold_ms = min(22000, max(8000, 5000 + len(full) * 50))
             self._done_timer = self.root.after(hold_ms, self._maybe_return_idle)
         elif state == "error":
             self.err_sub.configure(text=(sub or "Please try again.")[:52])
@@ -573,6 +720,12 @@ class AnuFloatingUI:
                 self.cap_win.withdraw()
         elif state == "music":
             self._show_music_wave()
+
+        if self._anim_timer is None and (
+            state in ("listening", "understanding", "working")
+            or (state == "music" and self.ctrl.music_playing)
+        ):
+            self._animate()
 
     def _maybe_return_idle(self) -> None:
         if self.state != "completed":
@@ -584,12 +737,18 @@ class AnuFloatingUI:
         self._render_state("idle")
 
     def _on_mic_click(self) -> None:
-        # Paint LISTENING immediately on click (0ms lag) before starting the mic thread.
-        if not self.ctrl.busy and not self.ctrl.hands_free and not self.ctrl.listening_once:
-            self._render_state("listening", self.ctrl.listen_caption())
+        # Paint LISTENING immediately on click (0ms lag) when mic is granted; never show fake captions.
+        if (
+            not self.ctrl.busy
+            and not self.ctrl.hands_free
+            and not self.ctrl.listening_once
+            and self.ctrl.mic_status in ("unknown", "granted")
+        ):
+            self._render_state("listening", "")
         self.ctrl.listen_once()
 
     def _animate(self) -> None:
+        self._anim_timer = None
         if self.ctrl._closing:
             return
         if self.state == "listening":
@@ -605,16 +764,57 @@ class AnuFloatingUI:
             self.music_wave.step(mode="music")
             delay = 45
         else:
-            delay = 80
-        self.root.after(delay, self._animate)
+            return
+        self._anim_timer = self.root.after(delay, self._animate)
 
     # ------------------------------------------------------------------ Hotkeys & Drag
+    def _on_escape(self) -> None:
+        import time as _t
+        now = _t.monotonic()
+        if now - self._last_esc_ts < 0.18:
+            return
+        self._last_esc_ts = now
+
+        if self._settings_win and self._settings_win.winfo_exists():
+            self._settings_win.destroy()
+            self._settings_win = None
+        self._dismiss_caption()
+        self.ctrl.cancel()
+
     def _bind_hotkeys(self) -> None:
-        self.root.bind("<Escape>", lambda _e: self.ctrl.cancel())
-        self.root.bind("<Control-comma>", lambda _e: self.toggle_settings())
+        self.root.bind_all("<Escape>", lambda _e: self._on_escape())
+        self.root.bind_all("<Control-comma>", lambda _e: self.toggle_settings())
         self.root.bind("<Control-m>", lambda _e: self.ctrl.listen_once())
         self.root.bind("<Control-M>", lambda _e: self.ctrl.open_music_mode())
         self.root.bind("<Control-space>", lambda _e: self.ctrl.toggle_hands_free())
+        self.root.after(150, self._start_global_esc_hook)
+
+    def _start_global_esc_hook(self) -> None:
+        try:
+            from pynput import keyboard
+
+            def _on_press(key):
+                if key != keyboard.Key.esc or self.ctrl._closing:
+                    return
+                speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
+                settings_open = bool(self._settings_win and self._settings_win.winfo_exists())
+                cap_open = bool(self.cap_win.winfo_viewable())
+                if (
+                    self.ctrl.listening_once
+                    or self.ctrl.busy
+                    or speaking
+                    or settings_open
+                    or self._gate_active
+                    or cap_open
+                    or self.state != "idle"
+                ):
+                    self.ctrl.events.put(("global_escape",))
+
+            self._esc_listener = keyboard.Listener(on_press=_on_press)
+            self._esc_listener.daemon = True
+            self._esc_listener.start()
+        except Exception:
+            self._esc_listener = None
 
     def _start_drag(self, event) -> None:
         self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
@@ -653,7 +853,7 @@ class AnuFloatingUI:
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         x = max(8, (sw - self.pill_w) // 2)
-        y = (sh - self.pill_h - 60) if self.ctrl.position == "bottom" else 18
+        y = (sh - self.pill_h - 60) if self.ctrl.position == "bottom" else 10
         self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+{y}")
 
     # ------------------------------------------------------------------ Input
@@ -765,7 +965,7 @@ class AnuFloatingUI:
 
         tabs = [
             ("general", "⚙  General"),
-            ("apis", "🔑  APIs (Free)"),
+            ("apis", "🔑  APIs & Models"),
             ("voice", "🎙  Voice & Audio"),
             ("appearance", "🎨  Appearance"),
             ("hotkeys", "⌨  Hotkeys"),
@@ -805,7 +1005,7 @@ class AnuFloatingUI:
         row = tk.Frame(parent, bg=SET_BG)
         row.pack(fill="x", pady=6)
         tk.Label(row, text=label, fg=TEXT, bg=SET_BG, font=("Segoe UI", 9)).pack(side="left")
-        sw = ToggleSwitch(row, value=value, on_change=on_change, bg=SET_BG, on_color=self.accent, off_color="#b7cae4")
+        sw = ToggleSwitch(row, value=value, on_change=on_change, bg=SET_BG, on_color=self.accent, off_color="#cbd5e1")
         sw.pack(side="right")
         return sw
 
@@ -842,12 +1042,31 @@ class AnuFloatingUI:
         p = tk.Frame(self._s_content, bg=SET_BG)
         self._s_pages["apis"] = p
 
-        tk.Label(p, text="Multiple Free AI APIs & Fastest Models", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(2, 2))
-        tk.Label(p, text="Add any keys below (saved safely to .env). Click 'Get Free Key' to open the signup page in Brave, and 'Use' to switch instantly.",
+        hdr_row = tk.Frame(p, bg=SET_BG)
+        hdr_row.pack(fill="x", pady=(2, 2))
+        tk.Label(hdr_row, text="All AI Models & Free APIs", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 10)).pack(side="left")
+        RoundedButton(
+            hdr_row, text="Save Changes", command=self._on_save_all_changes,
+            bg=self.accent, hover_bg="#2563eb", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=SET_BG, radius=12, padx=14, pady=3, width=110, height=28
+        ).pack(side="right")
+
+        tk.Label(p, text="Select or type any model for any provider below, then click 'Save Changes' to apply & save to .env.",
                  fg=SUB, bg=SET_BG, font=("Segoe UI", 8), wraplength=490, justify="left").pack(anchor="w", pady=(0, 6))
 
-        self._api_status_lbl = tk.Label(p, text=f"Active: {FREE_PROVIDERS.get(self.ctrl.active_provider, {}).get('label', self.ctrl.active_provider)}",
-                                        fg=self.accent, bg=SET_BG, font=("Segoe UI Semibold", 8))
+        act_row = tk.Frame(p, bg=SET_BG)
+        act_row.pack(fill="x", pady=(0, 4))
+        tk.Label(act_row, text="Active Provider:", fg=SUB, bg=SET_BG, font=("Segoe UI Semibold", 8)).pack(side="left", padx=(0, 6))
+        prov_ids = list(FREE_PROVIDERS.keys())
+        self._active_prov_var = tk.StringVar(value=self.ctrl.active_provider)
+        pcb = ttk.Combobox(act_row, textvariable=self._active_prov_var, values=prov_ids, state="readonly", width=16)
+        pcb.pack(side="left")
+
+        self._api_status_lbl = tk.Label(
+            p,
+            text=f"Active: {FREE_PROVIDERS.get(self.ctrl.active_provider, {}).get('label', self.ctrl.active_provider)}",
+            fg=self.accent, bg=SET_BG, font=("Segoe UI Semibold", 8),
+        )
         self._api_status_lbl.pack(anchor="w", pady=(0, 4))
 
         self._setting_row(p, "Auto-Fallback to Next API on 429 / Error", self.ctrl.auto_fallback,
@@ -887,13 +1106,19 @@ class AnuFloatingUI:
 
             mv = tk.StringVar(value=(self.ctrl.settings.get_model(pid) if self.ctrl.settings else meta["default_model"]) or meta["default_model"])
             self._api_model_vars[pid] = mv
-            mcb = ttk.Combobox(row, textvariable=mv, values=meta["fast_models"], width=22)
+            mcb = ttk.Combobox(row, textvariable=mv, values=meta["fast_models"], width=24)
             mcb.pack(side="left", padx=(5, 4))
 
-            tk.Button(row, text="Save", command=lambda k=pid: self._on_save_api(k),
-                      bg=SET_ACTIVE, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=3, cursor="hand2").pack(side="left", padx=2)
-            tk.Button(row, text="Use", command=lambda k=pid: self._on_use_api(k),
-                      bg=self.accent, fg="#ffffff", relief="flat", font=("Segoe UI Semibold", 8), padx=8, pady=3, cursor="hand2").pack(side="left", padx=(2, 0))
+            RoundedButton(
+                row, text="Save", command=lambda k=pid: self._on_save_api(k),
+                bg=SET_ACTIVE, hover_bg="#c4daf7", active_bg="#b3cff5", fg=TEXT,
+                border=PILL_LINE, parent_bg=SET_CARD, radius=10, padx=8, pady=1, width=48, height=24
+            ).pack(side="left", padx=2)
+            RoundedButton(
+                row, text="Use", command=lambda k=pid: self._on_use_api(k),
+                bg=self.accent, hover_bg="#2563eb", active_bg="#1e40af", fg="#ffffff",
+                border=self.accent, parent_bg=SET_CARD, radius=10, padx=8, pady=1, width=44, height=24
+            ).pack(side="left", padx=(2, 0))
 
             if pid == "custom":
                 urow = tk.Frame(card, bg=SET_CARD)
@@ -901,6 +1126,30 @@ class AnuFloatingUI:
                 tk.Label(urow, text="Base URL:", fg=SUB, bg=SET_CARD, font=("Segoe UI", 7)).pack(side="left", padx=(0, 4))
                 tk.Entry(urow, textvariable=self._custom_url_var, bg=PILL_BG, fg=TEXT, relief="flat",
                          font=("Segoe UI", 8), highlightbackground=PILL_LINE, highlightthickness=1).pack(side="left", fill="x", expand=True, ipady=2)
+
+        foot = tk.Frame(p, bg=SET_BG)
+        foot.pack(fill="x", pady=(10, 4))
+        RoundedButton(
+            foot, text="Save Changes", command=self._on_save_all_changes,
+            bg=self.accent, hover_bg="#2563eb", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=SET_BG, radius=12, padx=16, pady=4, width=124, height=30
+        ).pack(side="right")
+
+    def _on_save_all_changes(self) -> None:
+        updates: dict[str, dict[str, str]] = {}
+        for pid in FREE_PROVIDERS:
+            updates[pid] = {
+                "api_key": self._api_key_vars[pid].get().strip(),
+                "model": self._api_model_vars[pid].get().strip(),
+                "base_url": self._custom_url_var.get().strip() if pid == "custom" else "",
+            }
+        chosen_prov = self._active_prov_var.get().strip() if hasattr(self, "_active_prov_var") else self.ctrl.active_provider
+        self._api_status_lbl.configure(text="Applying changes...", fg=SUB)
+        def _bg():
+            ok, msg = self.ctrl.save_all_providers(updates, active_provider=chosen_prov)
+            self.ctrl.events.put(("api_status", ok, msg))
+        import threading as _th
+        _th.Thread(target=_bg, daemon=True, name="anu-api-save").start()
 
     def _on_save_api(self, pid: str) -> None:
         key = self._api_key_vars[pid].get().strip()
@@ -917,16 +1166,18 @@ class AnuFloatingUI:
         if key:
             self._on_save_api(pid)
         model = self._api_model_vars[pid].get().strip()
-        ok, msg = self.ctrl.switch_provider(pid, model=model or None)
-        self._api_status_lbl.configure(text=msg, fg=GREEN if ok else RED)
-        if ok:
-            self._render_state("completed", sub=msg)
+        self._api_status_lbl.configure(text=f"Switching to {pid}...", fg=SUB)
+        def _bg():
+            ok, msg = self.ctrl.switch_provider(pid, model=model or None)
+            self.ctrl.events.put(("api_status", ok, msg))
+        import threading as _th
+        _th.Thread(target=_bg, daemon=True, name="anu-api-switch").start()
 
     def _build_settings_voice(self) -> None:
         p = tk.Frame(self._s_content, bg=SET_BG)
         self._s_pages["voice"] = p
 
-        tk.Label(p, text="Language (English or Hinglish only)", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
+        tk.Label(p, text="Language (Hindi / Hinglish / English)", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 3))
         lang_labels = [l for l, _ in LANGUAGE_CHOICES]
         cur_lang = next((l for l, code in LANGUAGE_CHOICES if code == self.ctrl.language), lang_labels[0])
         self._lang_var = tk.StringVar(value=cur_lang)
@@ -1021,6 +1272,8 @@ class AnuFloatingUI:
 
         self._setting_row(p, "Voice Output (TTS)", self.ctrl.voice_out,
                           lambda v: self.ctrl.set_pref("voice_out", v))
+        self._setting_row(p, "Background Noise Cancellation", self.ctrl.noise_cancellation,
+                          lambda v: self.ctrl.set_pref("noise_cancellation", v))
         self._setting_row(p, "Barge-In (Headphones)", self.ctrl.barge_in,
                           lambda v: self.ctrl.set_pref("barge_in", v))
 
@@ -1109,7 +1362,7 @@ class AnuFloatingUI:
         tk.Button(p, text="Open Music Bar", command=lambda: (self.toggle_settings(), self.ctrl.open_music_mode()),
                   bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w", pady=(0, 8))
         tk.Button(p, text="Quit Anu", command=self.close,
-                  bg="#fdecef", fg="#b91c1c", relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w")
+                  bg="#fee2e2", fg="#dc2626", relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w")
 
     def _on_mic_select(self, _e=None) -> None:
         chosen = self._mic_var.get()
@@ -1154,6 +1407,18 @@ class AnuFloatingUI:
                 latest_level = ev[1]
             elif kind == "live_caption":
                 latest_live_cap = ev[1]
+            elif kind == "api_status":
+                _, ok, msg = ev
+                if self._settings_win and self._settings_win.winfo_exists():
+                    for pid in FREE_PROVIDERS:
+                        if pid in self._api_key_vars:
+                            self._api_key_vars[pid].set("")
+                        if pid in self._api_dots and self.ctrl.settings and self.ctrl.settings.get_api_key(pid):
+                            self._api_dots[pid].configure(text="●", fg=GREEN)
+                    if hasattr(self, "_api_status_lbl"):
+                        self._api_status_lbl.configure(text=msg, fg=GREEN if ok else RED)
+                if ok:
+                    self._render_state("completed", sub=msg)
             elif kind == "prefs":
                 self._apply_appearance()
                 if self._settings_win and self._settings_win.winfo_exists():
@@ -1169,6 +1434,13 @@ class AnuFloatingUI:
                             SPEED_PRESETS[-1][0],
                         )
                         self._speed_var.set(cur_spd)
+                    if hasattr(self, "_lang_var"):
+                        cur_l = next((l for l, c in LANGUAGE_CHOICES if c == self.ctrl.language), LANGUAGE_CHOICES[0][0])
+                        self._lang_var.set(cur_l)
+                    if hasattr(self, "_voice_var"):
+                        cur_v = next((v[0] for v in VOICE_PRESETS if v[1] == self.ctrl.tts_voice), VOICE_PRESETS[0][0])
+                        self._voice_var.set(cur_v)
+                        self._sync_voice_buttons()
             elif kind == "ready":
                 self._apply_appearance()
                 self._render_state("idle")
@@ -1195,12 +1467,29 @@ class AnuFloatingUI:
                 self.music_sub.configure(text=sub)
                 self.play_btn.configure(text="⏸" if playing else "▶")
                 self._render_state("music")
+            elif kind == "global_escape":
+                self._on_escape()
+            elif kind == "mic_permission":
+                _, status, detail = ev
+                if status == "denied":
+                    self._show_mic_permission_banner(detail)
+                elif status == "unavailable":
+                    self._show_caption(detail, dot_color=RED)
             elif kind == "caption":
                 self._show_caption(ev[1], dot_color=self.accent)
             elif kind == "stt_partial":
-                self._show_caption(ev[1], dot_color=GREEN, tag="partial")
+                txt = (ev[1] or "").strip()
+                norm = " ".join(txt.lower().split())
+                if txt and norm != self._last_partial_norm:
+                    self._last_partial_norm = norm
+                    self._last_user_speech = txt
+                    self._show_caption(txt, dot_color=GREEN, tag="partial", speaker="You")
             elif kind == "stt_final":
-                self._show_caption(ev[1], dot_color=self.accent, tag="read")
+                txt = (ev[1] or "").strip()
+                if txt:
+                    self._last_user_speech = txt.split("  ·  ")[0].strip()
+                    self._last_partial_norm = " ".join(self._last_user_speech.lower().split())
+                    self._show_caption(txt, dot_color=self.accent, tag="read", speaker="You")
             elif kind == "minimize_ui":
                 self._user_minimized = True
                 self.cap_win.withdraw()
@@ -1219,13 +1508,20 @@ class AnuFloatingUI:
             self.mic_wave.set_level(latest_level)
             if self.state == "listening":
                 self.mic_wave.step(mode="mic")
-        if latest_live_cap is not None and (_t.monotonic() - self._last_cap_draw >= 0.11):
+        if latest_live_cap is not None and (_t.monotonic() - self._last_cap_draw >= 0.08):
             self._last_cap_draw = _t.monotonic()
             self._full_reply_text = latest_live_cap
-            self._show_caption(latest_live_cap, dot_color=self.accent, highlight_mode=bool(self._hl_timer))
-        self.root.after(16 if self.state == "listening" else 28, self._drain_events)
+            self._show_caption(latest_live_cap, dot_color=self.accent, highlight_mode=bool(self._hl_timer), speaker="Anu")
+        poll_ms = 16 if self.state == "listening" else (24 if self.state in ("understanding", "working") else 45)
+        self.root.after(poll_ms, self._drain_events)
 
     def close(self) -> None:
+        if self._esc_listener is not None:
+            try:
+                self._esc_listener.stop()
+            except Exception:
+                pass
+            self._esc_listener = None
         self.ctrl.shutdown()
         if self._settings_win and self._settings_win.winfo_exists():
             self._settings_win.destroy()
@@ -1258,9 +1554,6 @@ class AnuFloatingUI:
     def _periodic_trim(self) -> None:
         if self.ctrl._closing:
             return
-        if not self.ctrl.busy:
-            import gc
-            gc.collect()
         self.root.after(120000, self._periodic_trim)
 
     def run(self) -> int:

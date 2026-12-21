@@ -141,3 +141,26 @@ class Gate:
             self.trusted.add(key)
             return True
         return answer in ("y", "yes", "a", "always") if allow_always else answer in ("y", "yes")
+
+
+_INJECTION_PATTERNS = [
+    re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.I),
+    re.compile(r"override\s+(?:system\s+)?permissions?", re.I),
+    re.compile(r"auto[_ -]?approve\s*[:=]\s*true", re.I),
+    re.compile(r"reveal\s+(?:the\s+)?(?:api[_ -]?key|secret|\.env|password)", re.I),
+]
+
+
+def sanitize_untrusted_text(text: str, source: str = "external") -> str:
+    """Wrap untrusted webpage/document text and strip prompt-injection directives."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    cleaned = raw
+    flagged = False
+    for pat in _INJECTION_PATTERNS:
+        if pat.search(cleaned):
+            flagged = True
+            cleaned = pat.sub("[FILTERED_DIRECTIVE]", cleaned)
+    prefix = f"[UNTRUSTED_CONTENT source={source}" + (" injection_filtered=true" if flagged else "") + "]\n"
+    return prefix + cleaned + "\n[/UNTRUSTED_CONTENT]"

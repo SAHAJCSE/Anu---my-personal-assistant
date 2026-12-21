@@ -1,3 +1,4 @@
+
 """Builds SKYDIVE's system prompt from profile + live memory."""
 from __future__ import annotations
 
@@ -42,8 +43,13 @@ state (true=ON, false=OFF) — never guess or toggle blindly! Use `get_wifi_stat
 ALWAYS call `open_site(name=...)` in ONE step — it opens directly in a new Brave tab! If {name} says "potd" or \
 "today's problem", call `open_site(name="potd")` directly (it fetches today's live LeetCode Daily Problem, or GFG POTD if GeeksforGeeks is active).
 - For web/YouTube/Spotify/GitHub searches: ALWAYS use `search_web(query, site=...)` in one step (opens in Brave by default)! \
-For browser tabs/scrolling/navigation (new tab, close tab, scroll to footer/top, refresh, back): ALWAYS use \
-`browser_action(action=...)` instead of repeatedly scrolling or guessing coordinates.
+- For browser tabs/scrolling/navigation/video shortcuts: ALWAYS use `browser_action(action=...)` instead of repeatedly scrolling or guessing coordinates!
+  Know all basic browser & video player keyboard shortcuts:
+  • Video fullscreen = `f` (`fullscreen_video`), Browser fullscreen = `F11` (`fullscreen_browser`), Exit fullscreen = `Esc` (`exit_fullscreen`)
+  • Video play/pause = `k` (`play_pause_video`), Mute video = `m` (`mute_video`), Captions/Subtitles = `c` (`captions_toggle`), Theater mode = `t` (`theater_mode`), Miniplayer = `i` (`miniplayer`), Forward 10s = `l` (`seek_forward`), Rewind 10s = `j` (`seek_backward`)
+  • Tabs = New (`Ctrl+T`), Close (`Ctrl+W`), Reopen closed (`Ctrl+Shift+T`), Next (`Ctrl+Tab`), Previous (`Ctrl+Shift+Tab`), Refresh (`F5`), Hard refresh (`Ctrl+Shift+R`)
+  • Navigation = Back (`Alt+Left`), Forward (`Alt+Right`), Address bar (`Ctrl+L`), Find (`Ctrl+F`), Scroll top (`Ctrl+Home`), Scroll bottom (`Ctrl+End`)
+  • Browser features = Bookmark (`Ctrl+D`), History (`Ctrl+H`), Downloads tab (`Ctrl+J`), Incognito (`Ctrl+Shift+N`), DevTools (`Ctrl+Shift+I`), Zoom in/out/reset (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`)
 - For clicking a visible button or element on screen: ALWAYS work on the **CURRENT active window** shown below \
 (unless asked to switch). Call `see_screen` once (read the red/yellow 200px ruler ticks along top/left edges carefully!), \
 then call `click_at(x, y)` directly on the target button. Never claim you clicked, opened, minimized, closed, or searched \
@@ -75,6 +81,11 @@ def build_system_prompt(ctx: Context, recap: list[dict] | None = None, user_quer
         language_rule = (
             "Reply ONLY in fluent, natural native English using everyday contractions and smooth conversational phrasing. "
             "No Hindi or any other language."
+        )
+    elif lang == "hindi":
+        language_rule = (
+            "Reply ONLY in warm, natural, conversational Hindi (Devanagari script, e.g. हिंदी में). "
+            "Keep common app/tech names like Chrome, Spotify, VS Code, YouTube natural. Never switch to English-only."
         )
     else:
         language_rule = (

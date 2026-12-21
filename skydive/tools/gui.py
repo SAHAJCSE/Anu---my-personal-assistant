@@ -519,11 +519,16 @@ def close_window(ctx, title: str) -> str:
 
 
 @tool("browser_action",
-      "Perform instant browser tab/navigation actions (new_tab, close_tab, reopen_tab, next_tab, prev_tab, refresh, back, forward, address_bar, page_down, page_up, scroll_top, scroll_bottom, find).",
+      "Perform instant browser tab, navigation, zoom & video player actions (new_tab, close_tab, reopen_tab, next_tab, prev_tab, refresh, hard_refresh, back, forward, address_bar, page_down, page_up, scroll_top, scroll_bottom, find, bookmark, history, downloads_tab, incognito, devtools, zoom_in, zoom_out, zoom_reset, fullscreen_video [f], fullscreen_browser [f11], exit_fullscreen [esc], play_pause_video [k], mute_video [m], captions_toggle [c], theater_mode [t], miniplayer [i], seek_forward [l], seek_backward [j]).",
       {"action": {"type": "string", "enum": [
           "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab",
-          "refresh", "back", "forward", "address_bar",
+          "refresh", "hard_refresh", "back", "forward", "address_bar",
           "page_down", "page_up", "scroll_top", "scroll_bottom", "find",
+          "bookmark", "history", "downloads_tab", "incognito", "devtools",
+          "zoom_in", "zoom_out", "zoom_reset",
+          "fullscreen_video", "fullscreen_browser", "exit_fullscreen",
+          "play_pause_video", "mute_video", "captions_toggle", "theater_mode",
+          "miniplayer", "seek_forward", "seek_backward",
       ]},
        "window": {"type": "string"}},
       ["action"])
@@ -538,6 +543,7 @@ def browser_action(ctx, action: str, window: str = "") -> str:
         "next_tab": ("ctrl", "tab"),
         "prev_tab": ("ctrl", "shift", "tab"),
         "refresh": ("f5",),
+        "hard_refresh": ("ctrl", "shift", "r"),
         "back": ("alt", "left"),
         "forward": ("alt", "right"),
         "address_bar": ("ctrl", "l"),
@@ -546,6 +552,24 @@ def browser_action(ctx, action: str, window: str = "") -> str:
         "scroll_top": ("ctrl", "home"),
         "scroll_bottom": ("ctrl", "end"),
         "find": ("ctrl", "f"),
+        "bookmark": ("ctrl", "d"),
+        "history": ("ctrl", "h"),
+        "downloads_tab": ("ctrl", "j"),
+        "incognito": ("ctrl", "shift", "n"),
+        "devtools": ("ctrl", "shift", "i"),
+        "zoom_in": ("ctrl", "="),
+        "zoom_out": ("ctrl", "-"),
+        "zoom_reset": ("ctrl", "0"),
+        "fullscreen_video": ("f",),
+        "fullscreen_browser": ("f11",),
+        "exit_fullscreen": ("escape",),
+        "play_pause_video": ("k",),
+        "mute_video": ("m",),
+        "captions_toggle": ("c",),
+        "theater_mode": ("t",),
+        "miniplayer": ("i",),
+        "seek_forward": ("l",),
+        "seek_backward": ("j",),
     }
     combo = key_map.get(action.lower())
     if not combo:

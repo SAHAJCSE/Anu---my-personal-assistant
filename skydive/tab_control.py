@@ -248,8 +248,18 @@ def close_captured_tab(target: BrowserTarget | None = None, req_id: str = "") ->
         }
 
 
+_VIDEO_SITES = ("youtube", "netflix", "hotstar", "prime video", "twitch", "vimeo", "jiocinema", "sony liv", "mx player", "dailymotion")
+
+
+def is_video_tab(target: BrowserTarget | None) -> bool:
+    if not target:
+        return False
+    low = (target.tab_title or "").lower()
+    return any(s in low for s in _VIDEO_SITES)
+
+
 def browser_tab_shortcut(action: str, target: BrowserTarget | None = None, req_id: str = "") -> dict[str, Any]:
-    """Run safe instant tab shortcuts (new_tab, reopen_tab, next_tab, prev_tab, refresh) on target hwnd."""
+    """Run safe instant browser tab, navigation & video shortcuts on the target hwnd."""
     if not sys.platform.startswith("win"):
         return {"ok": False, "error": "Tab control is only supported on Windows."}
     combos = {
@@ -258,14 +268,45 @@ def browser_tab_shortcut(action: str, target: BrowserTarget | None = None, req_i
         "next_tab": ("ctrl", "tab"),
         "prev_tab": ("ctrl", "shift", "tab"),
         "refresh": ("f5",),
+        "hard_refresh": ("ctrl", "shift", "r"),
+        "back": ("alt", "left"),
+        "forward": ("alt", "right"),
+        "address_bar": ("ctrl", "l"),
+        "find": ("ctrl", "f"),
+        "bookmark": ("ctrl", "d"),
+        "history": ("ctrl", "h"),
+        "downloads_tab": ("ctrl", "j"),
+        "incognito": ("ctrl", "shift", "n"),
+        "devtools": ("ctrl", "shift", "i"),
+        "zoom_in": ("ctrl", "="),
+        "zoom_out": ("ctrl", "-"),
+        "zoom_reset": ("ctrl", "0"),
+        "page_down": ("pagedown",),
+        "page_up": ("pageup",),
+        "scroll_top": ("ctrl", "home"),
+        "scroll_bottom": ("ctrl", "end"),
+        # Video & Fullscreen controls
+        "fullscreen_video": ("f",),
+        "fullscreen_browser": ("f11",),
+        "exit_fullscreen": ("escape",),
+        "play_pause_video": ("k",),
+        "mute_video": ("m",),
+        "captions_toggle": ("c",),
+        "theater_mode": ("t",),
+        "miniplayer": ("i",),
+        "seek_forward": ("l",),
+        "seek_backward": ("j",),
     }
-    combo = combos.get(action)
-    if not combo:
-        return {"ok": False, "error": f"Unknown tab action '{action}'."}
     with tracker.measure(f"tab.{action}", req_id=req_id):
         tgt = target or capture_active_target()
         if tgt is None:
             return {"ok": False, "error": "No open browser window found."}
+        eff_action = action
+        if action == "fullscreen_auto":
+            eff_action = "fullscreen_video" if is_video_tab(tgt) else "fullscreen_browser"
+        combo = combos.get(eff_action)
+        if not combo:
+            return {"ok": False, "error": f"Unknown tab action '{action}'."}
         from .tools.gui import _force_foreground
         import pyautogui
         _force_foreground(tgt.hwnd)
@@ -274,4 +315,4 @@ def browser_tab_shortcut(action: str, target: BrowserTarget | None = None, req_i
             pyautogui.press(combo[0])
         else:
             pyautogui.hotkey(*combo)
-        return {"ok": True, "action": action, "browser": tgt.browser, "hwnd": tgt.hwnd}
+        return {"ok": True, "action": eff_action, "browser": tgt.browser, "hwnd": tgt.hwnd}

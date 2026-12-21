@@ -11,9 +11,102 @@ import threading
 import time
 
 SAMPLE_RATE = 16000
-HINGLISH_PROMPT = "Hinglish conversation: Hindi and English mixed, written strictly in Roman script. Tech words in English."
-ENGLISH_PROMPT = "Clear English conversation about desktop control, apps, YouTube, music, coding, and tasks."
+HINGLISH_PROMPT = (
+    "Hinglish conversation in Roman script with English tech and app names: "
+    "Open Chrome, Spotify, VS Code, Notepad, GFG, CodeChef, Codeforces, YouTube, "
+    "volume, brightness, Wi-Fi, Bluetooth, close tab, next tab, sleep laptop, lock screen."
+)
+HINDI_PROMPT = (
+    "साफ हिंदी बातचीत और डेस्कटॉप कमांड: क्रोम खोलो, स्पॉटिफाई, वॉल्यूम, ब्राइटनेस, वाई-फाई, टैब बंद करो।"
+)
+ENGLISH_PROMPT = (
+    "Clear English commands for desktop control: Open Chrome, Spotify, VS Code, Notepad, "
+    "GFG, CodeChef, Codeforces, YouTube, volume, brightness, Wi-Fi, close tab, sleep laptop."
+)
 STOP_WORDS = {"bye", "goodbye", "exit", "quit", "stop listening", "band karo", "bas"}
+
+
+def denoise_audio(audio, noise_sample=None, sample_rate: int = SAMPLE_RATE,
+                  strength: float = 1.25, floor_ratio: float = 0.14):
+    """Fast NumPy spectral noise cancellation + 80Hz high-pass filter.
+
+    Removes fan hum, AC rumble, and steady background hiss while preserving
+    speech clarity with a soft spectral floor (zero external dependencies).
+    """
+    import numpy as np
+    x = np.asarray(audio, dtype="float32")
+    if x.size < 512:
+        return x
+    # Remove DC offset
+    x = x - float(np.mean(x))
+
+    n_fft = 512
+    hop = 256
+    win = np.hanning(n_fft).astype("float32")
+
+    def _stft_mag(sig):
+        if sig.size < n_fft:
+            sig = np.pad(sig, (0, n_fft - sig.size))
+        n_frames = 1 + (sig.size - n_fft) // hop
+        idx = np.arange(n_fft)[None, :] + np.arange(n_frames)[:, None] * hop
+        frames = sig[idx] * win[None, :]
+        return np.fft.rfft(frames, axis=1)
+
+    orig_len = x.size
+    pad_len = (hop - (x.size - n_fft) % hop) % hop
+    if pad_len:
+        x_pad = np.pad(x, (0, pad_len))
+    else:
+        x_pad = x
+
+    spec = _stft_mag(x_pad)
+    mag = np.abs(spec)
+    phase = np.angle(spec)
+
+    # Estimate per-bin noise profile from captured ambient noise or quietest 15% frames
+    if noise_sample is not None and len(noise_sample) >= 256:
+        ns = np.asarray(noise_sample, dtype="float32")
+        ns = ns - float(np.mean(ns))
+        noise_mag = np.mean(np.abs(_stft_mag(ns)), axis=0)
+    else:
+        frame_energy = np.mean(mag ** 2, axis=1)
+        k = max(1, int(len(frame_energy) * 0.15))
+        quiet_idx = np.argsort(frame_energy)[:k]
+        noise_mag = np.mean(mag[quiet_idx], axis=0)
+
+    # Attenuate low-frequency rumble below 80 Hz
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / max(8000, int(sample_rate)))
+    hp_mask = np.where(freqs < 80.0, 0.15, 1.0).astype("float32")
+
+    # Soft Wiener-style spectral subtraction
+    clean_mag = np.maximum(mag - strength * noise_mag[None, :], floor_ratio * mag) * hp_mask[None, :]
+    clean_spec = clean_mag * np.exp(1j * phase)
+    frames_out = np.fft.irfft(clean_spec, n=n_fft, axis=1).astype("float32") * win[None, :]
+
+    out = np.zeros(x_pad.size, dtype="float32")
+    w_sum = np.zeros(x_pad.size, dtype="float32")
+    win_sq = win ** 2
+    for i in range(frames_out.shape[0]):
+        s = i * hop
+        out[s : s + n_fft] += frames_out[i]
+        w_sum[s : s + n_fft] += win_sq
+    out = out / np.maximum(w_sum, 1e-6)
+    return out[:orig_len].astype("float32")
+
+
+def normalize_speech_audio(audio, target_peak: float = 0.70, max_gain: float = 15.0):
+    """Boost quiet microphone recordings to a healthy level without amplifying pure silence."""
+    import numpy as np
+    arr = np.asarray(audio, dtype="float32")
+    if arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak < 0.002:
+        return arr
+    gain = min(max_gain, target_peak / peak)
+    if gain > 1.05:
+        arr = np.clip(arr * gain, -1.0, 1.0)
+    return arr.astype("float32")
 
 
 def audio_to_wav_bytes(audio, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -35,7 +128,8 @@ def audio_to_wav_bytes(audio, sample_rate: int = SAMPLE_RATE) -> bytes:
 def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds: float = 10.0,
                      threshold: float | None = None, stop_ev: threading.Event | None = None,
                      on_level=None, on_speech_start=None, on_partial_audio=None,
-                     partial_interval: float = 0.9, device: int | None = None):
+                     partial_interval: float = 0.9, device: int | None = None,
+                     noise_cancel: bool = True):
     """Capture one spoken utterance from the mic without loading Whisper.
 
     Fires `on_speech_start()` immediately on speech onset (to snapshot the exact active browser
@@ -54,7 +148,8 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
     from .audio_level import AudioLevelTracker
     block_sec = 0.032  # ~31 Hz real-time updates for crisp bar sync
     block = int(sr * block_sec)
-    preroll = collections.deque(maxlen=12)  # ~0.38s pre-roll so first word is never clipped
+    preroll = collections.deque(maxlen=15)  # ~0.48s pre-roll so first word is never clipped
+    noise_chunks = collections.deque(maxlen=12)
     level_tracker = AudioLevelTracker(bars=28, sample_rate=sr) if on_level else None
     chunks = []
     ambient = []
@@ -79,6 +174,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 return None
             data, _ = st.read(block)
             mono = data[:, 0].copy()
+            mono = mono - float(np.mean(mono))
             rms = float(np.sqrt(np.mean(mono ** 2)))
             if on_level and level_tracker is not None:
                 try:
@@ -86,22 +182,25 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 except Exception:
                     pass
 
-            if not started and adaptive_thresh is None and len(ambient) < 6:
+            if not started and adaptive_thresh is None and len(ambient) < 3:
                 ambient.append(rms)
                 preroll.append(mono)
-                if len(ambient) == 6:
+                noise_chunks.append(mono)
+                if len(ambient) == 3:
                     floor = float(np.median(ambient))
-                    adaptive_thresh = max(0.0055, min(0.035, floor * 2.3))
+                    adaptive_thresh = max(0.0012, min(0.012, floor * 1.65))
                 continue
 
-            cur_thresh = adaptive_thresh if adaptive_thresh is not None else 0.010
+            cur_thresh = adaptive_thresh if adaptive_thresh is not None else 0.0035
             is_loud = rms > cur_thresh
 
             if not started:
                 preroll.append(mono)
+                if not is_loud:
+                    noise_chunks.append(mono)
                 if is_loud:
                     active_streak += 1
-                    if active_streak >= 3 or rms > cur_thresh * 2.0:
+                    if active_streak >= 2 or rms > cur_thresh * 1.6:
                         started = True
                         chunks.extend(preroll)
                         active_frames = active_streak
@@ -129,16 +228,24 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                     try:
                         snap = np.concatenate(chunks).astype("float32")
                         snap16 = Listener._resample_to_16k(snap, sr)
+                        if noise_cancel:
+                            ns16 = Listener._resample_to_16k(np.concatenate(noise_chunks).astype("float32"), sr) if noise_chunks else None
+                            snap16 = denoise_audio(snap16, noise_sample=ns16, sample_rate=SAMPLE_RATE)
+                        snap16 = normalize_speech_audio(snap16)
                         on_partial_audio(audio_to_wav_bytes(snap16))
                     except Exception:
                         pass
                 if quiet >= silence:
                     break
 
-    if not chunks or active_frames < 5:
+    if not chunks or active_frames < 3:
         return None
     audio = np.concatenate(chunks).astype("float32")
-    return Listener._resample_to_16k(audio, sr)
+    audio16 = Listener._resample_to_16k(audio, sr)
+    if noise_cancel:
+        ns16 = Listener._resample_to_16k(np.concatenate(noise_chunks).astype("float32"), sr) if noise_chunks else None
+        audio16 = denoise_audio(audio16, noise_sample=ns16, sample_rate=SAMPLE_RATE)
+    return normalize_speech_audio(audio16)
 
 
 def list_input_devices() -> list[tuple[int | None, str]]:
@@ -156,6 +263,35 @@ def list_input_devices() -> list[tuple[int | None, str]]:
     except Exception:
         pass
     return out
+
+
+def check_mic_permission(device: int | None = None) -> tuple[str, str]:
+    """Probe microphone availability and OS permission state.
+
+    Returns (status, detail) where status is 'granted', 'denied', or 'unavailable'.
+    """
+    try:
+        import sounddevice as sd
+        devs = sd.query_devices()
+        has_input = any(d.get("max_input_channels", 0) > 0 for d in devs)
+        if not has_input:
+            return "unavailable", "No microphone input device detected. Text input remains active."
+        try:
+            dev = sd.query_devices(device=device, kind="input") if device is not None else sd.query_devices(kind="input")
+            sr = int(dev.get("default_samplerate") or SAMPLE_RATE)
+        except Exception:
+            sr = SAMPLE_RATE
+        try:
+            with sd.InputStream(device=device, samplerate=sr, channels=1, dtype="float32", blocksize=512):
+                pass
+            return "granted", "Microphone ready."
+        except Exception as e:
+            msg = str(e).lower()
+            if any(k in msg for k in ("access", "denied", "permission", "privacy", "not allowed", "unanticipated host error")):
+                return "denied", "Microphone access is denied. Enable it in Windows Settings → Privacy → Microphone."
+            return "unavailable", f"Microphone unavailable: {str(e)[:80]}"
+    except Exception as e:
+        return "unavailable", f"Audio system unavailable: {str(e)[:80]}"
 
 
 def play_chime(kind: str = "start") -> None:
@@ -203,6 +339,7 @@ class Speaker:
         self._pygame = None
         self._channel = None
         self._gemini_client = None
+        self._gemini_tts_cooldown_until = 0.0
         try:
             import pygame
             pygame.mixer.init()
@@ -414,16 +551,18 @@ class Speaker:
 
                     ok = False
                     path = ""
-                    if use_voice.startswith("gemini:"):
+                    if use_voice.startswith("gemini:") and time.monotonic() >= self._gemini_tts_cooldown_until:
                         g_name = use_voice.split(":", 1)[1].strip()
                         fd, path = tempfile.mkstemp(suffix=".wav")
                         os.close(fd)
                         ok = self._gemini_tts_save_wav(full_text, g_name, path, rate=use_rate)
-                        if not ok and os.path.exists(path):
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
+                        if not ok:
+                            self._gemini_tts_cooldown_until = time.monotonic() + 120.0
+                            if os.path.exists(path):
+                                try:
+                                    os.remove(path)
+                                except OSError:
+                                    pass
 
                     if not ok:
                         fd, path = tempfile.mkstemp(suffix=".mp3")
@@ -515,6 +654,7 @@ class Speaker:
 def _clean_for_speech(text: str) -> str:
     text = re.sub(r"[*_`#]", "", text)
     text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", text)
+    text = re.sub(r"\s*([,;:])\s*", r"\1 ", text)
     cleaned = re.sub(r"\s+", " ", text).strip()
     return cleaned if any(ch.isalnum() for ch in cleaned) else ""
 
@@ -538,8 +678,8 @@ class SentenceChunker:
             if not cleaned:
                 self.buf = rest
                 continue
-            # First sentence flushes fast so audio starts immediately after a task finishes
-            min_len = 10 if self._emitted == 0 else 28
+            # First sentence flushes fast so audio starts immediately; subsequent chunks merge short clauses
+            min_len = 10 if self._emitted == 0 else 42
             if len(cleaned) < min_len and not rest.strip():
                 return
             if len(cleaned) < min_len and rest.strip():
@@ -565,9 +705,10 @@ class SentenceChunker:
 class Listener:
     def __init__(self, model_size: str):
         from faster_whisper import WhisperModel
-        # CPU int8 with fast model loading; auto-uses cached model if present.
+        # CPU int8 with fast multi-threaded loading; auto-uses cached model if present.
         self.model_size = model_size
-        self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        cpu_threads = max(2, min(4, (os.cpu_count() or 4)))
+        self.model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
 
     @staticmethod
     def _resample_to_16k(audio, src_rate: int):
@@ -593,14 +734,26 @@ class Listener:
         )
 
     def transcribe(self, audio, lang_mode: str = "hinglish") -> str:
-        # Lock Whisper strictly to English/Roman script so no random 3rd language or Devanagari appears.
-        prompt = ENGLISH_PROMPT if (lang_mode or "").lower() == "english" else HINGLISH_PROMPT
+        mode = (lang_mode or "hinglish").lower()
+        if mode == "hindi":
+            whisper_lang = "hi"
+            prompt = HINDI_PROMPT
+        elif mode == "english":
+            whisper_lang = "en"
+            prompt = ENGLISH_PROMPT
+        else:
+            whisper_lang = "en"
+            prompt = HINGLISH_PROMPT
+        norm_audio = normalize_speech_audio(audio)
         segs, _ = self.model.transcribe(
-            audio,
-            language="en",
+            norm_audio,
+            language=whisper_lang,
             initial_prompt=prompt,
             vad_filter=False,
-            beam_size=1,
+            beam_size=2,
+            best_of=1,
+            no_speech_threshold=0.65,
+            log_prob_threshold=-1.0,
             condition_on_previous_text=False,
         )
         text = " ".join(s.text.strip() for s in segs).strip()

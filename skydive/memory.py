@@ -67,6 +67,14 @@ class Memory:
         self._lock = threading.RLock()
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        if str(path) != ":memory:":
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=NORMAL")
+                self.db.execute("PRAGMA busy_timeout=5000")
+            except sqlite3.Error:
+                pass
+        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
         from .memory_engine import MemoryEngine
         self.engine = MemoryEngine(self.path, conn=self.db, lock=self._lock)

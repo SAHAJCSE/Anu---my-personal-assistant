@@ -10,13 +10,12 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import system_control as sc
-from .music_service import music_service
-from .tab_control import BrowserTarget, browser_tab_shortcut, close_captured_tab
 from .telemetry import new_request_id, tracker
-from .tools.desktop import find_browser_exe, open_url_in_browser
+
+if TYPE_CHECKING:
+    from .tab_control import BrowserTarget
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -48,18 +47,172 @@ _FAST_LAUNCH: dict[str, tuple[str, str]] = {
     "brave browser": ("browser", "brave"),
     "edge": ("browser", "msedge"),
     "microsoft edge": ("browser", "msedge"),
+    "vs code": ("vscode", "code"),
+    "vscode": ("vscode", "code"),
+    "visual studio code": ("vscode", "code"),
+    "code": ("vscode", "code"),
+    "work": ("vscode", "code"),
+    "work mode": ("vscode", "code"),
+    "coding": ("vscode", "code"),
+    "coding mode": ("vscode", "code"),
+    "word": ("exe", "winword.exe"),
+    "microsoft word": ("exe", "winword.exe"),
+    "excel": ("exe", "excel.exe"),
+    "microsoft excel": ("exe", "excel.exe"),
+    "powerpoint": ("exe", "powerpnt.exe"),
+    "outlook": ("exe", "outlook.exe"),
+    "snipping tool": ("exe", "snippingtool.exe"),
+    "control panel": ("exe", "control.exe"),
+    "device manager": ("uri", "devmgmt.msc"),
+    "camera": ("uri", "microsoft.windows.camera:"),
+    "clock": ("uri", "ms-clock:"),
+    "store": ("uri", "ms-windows-store:"),
+    "microsoft store": ("uri", "ms-windows-store:"),
     "youtube": ("url", "https://www.youtube.com"),
+    "yt": ("url", "https://www.youtube.com"),
     "leetcode": ("url", "https://leetcode.com"),
+    "lc": ("url", "https://leetcode.com"),
+    "gfg": ("url", "https://www.geeksforgeeks.org"),
+    "geeksforgeeks": ("url", "https://www.geeksforgeeks.org"),
+    "gfg potd": ("url", "https://www.geeksforgeeks.org/problem-of-the-day"),
+    "codechef": ("url", "https://www.codechef.com"),
+    "code chef": ("url", "https://www.codechef.com"),
+    "codeforces": ("url", "https://codeforces.com"),
+    "code forces": ("url", "https://codeforces.com"),
+    "hackerrank": ("url", "https://www.hackerrank.com"),
+    "striver": ("url", "https://takeuforward.org"),
+    "takeuforward": ("url", "https://takeuforward.org"),
     "github": ("url", "https://github.com"),
     "chatgpt": ("url", "https://chatgpt.com"),
+    "claude": ("url", "https://claude.ai"),
+    "gemini": ("url", "https://gemini.google.com"),
     "spotify": ("url", "https://open.spotify.com"),
     "gmail": ("url", "https://mail.google.com"),
+    "linkedin": ("url", "https://www.linkedin.com"),
+    "stackoverflow": ("url", "https://stackoverflow.com"),
+    "instagram": ("url", "https://www.instagram.com"),
+    "twitter": ("url", "https://x.com"),
+    "reddit": ("url", "https://www.reddit.com"),
+    "notion": ("url", "https://www.notion.so"),
+    "drive": ("url", "https://drive.google.com"),
+    "calendar": ("url", "https://calendar.google.com"),
     "downloads": ("folder", str(Path.home() / "Downloads")),
     "documents": ("folder", str(Path.home() / "Documents")),
     "desktop": ("folder", str(Path.home() / "OneDrive" / "Documents" / "Desktop")),
 }
 
 _LAUNCH_CACHE: dict[str, str] = {}
+_LOCAL_APP_INDEX: dict[str, tuple[str, str]] | None = None
+
+
+def warm_local_app_index() -> dict[str, tuple[str, str]]:
+    """Build an in-memory index of installed Windows apps (Start Apps + Start Menu .lnk) in <15ms."""
+    global _LOCAL_APP_INDEX
+    if _LOCAL_APP_INDEX is not None:
+        return _LOCAL_APP_INDEX
+    idx: dict[str, tuple[str, str]] = {}
+    # 1. Known common app executables (instant, zero disk scan)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    roaming_app = os.environ.get("APPDATA", "")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    known_bins = {
+        "vs code": [
+            str(Path(local_app) / r"Programs\Microsoft VS Code\Code.exe"),
+            str(Path(prog_files) / r"Microsoft VS Code\Code.exe"),
+        ],
+        "discord": [str(Path(local_app) / r"Discord\Update.exe")],
+        "whatsapp": [str(Path(local_app) / r"WhatsApp\WhatsApp.exe")],
+        "telegram": [str(Path(roaming_app) / r"Telegram Desktop\Telegram.exe")],
+        "vlc": [str(Path(prog_files) / r"VideoLAN\VLC\vlc.exe")],
+        "obs": [str(Path(prog_files) / r"obs-studio\bin\64bit\obs64.exe")],
+        "zoom": [str(Path(roaming_app) / r"Zoom\bin\Zoom.exe")],
+        "postman": [str(Path(local_app) / r"Postman\Postman.exe")],
+    }
+    for name, paths in known_bins.items():
+        for p in paths:
+            if p and Path(p).exists():
+                idx[name] = ("exe", p)
+                break
+
+    # 2. Cached Start Apps JSON (UWP/Store apps like WhatsApp, Spotify, etc.)
+    cache_file = Path(__file__).resolve().parent.parent / "data" / "start_apps_cache.json"
+    if cache_file.exists():
+        try:
+            import json
+            for item in json.loads(cache_file.read_text(encoding="utf-8")):
+                n = (item.get("name") or "").strip().lower()
+                aid = (item.get("id") or "").strip()
+                if n and aid and n not in idx and "uninstall" not in n:
+                    idx[n] = ("uwp", aid)
+        except Exception:
+            pass
+
+    # 3. Start Menu .lnk shortcuts (single shallow/rglob pass, cached forever in RAM)
+    if os.name == "nt":
+        for base in (
+            Path(roaming_app) / r"Microsoft\Windows\Start Menu\Programs",
+            Path(os.environ.get("PROGRAMDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+        ):
+            if not base.exists():
+                continue
+            try:
+                for lnk in base.rglob("*.lnk"):
+                    stem = lnk.stem.strip().lower()
+                    if stem and "uninstall" not in stem and stem not in idx:
+                        idx[stem] = ("lnk", str(lnk))
+            except Exception:
+                pass
+
+    _LOCAL_APP_INDEX = idx
+    # Pre-cache browser & VS Code exe paths so first launch is <5ms (no lazy desktop import)
+    for b_key, cands in (
+        ("chrome", (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            str(Path(local_app) / r"Google\Chrome\Application\chrome.exe"),
+        )),
+        ("brave", (
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+            str(Path(local_app) / r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        )),
+        ("msedge", (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        )),
+        ("vscode", (
+            str(Path(local_app) / r"Programs\Microsoft VS Code\Code.exe"),
+            str(Path(prog_files) / r"Microsoft VS Code\Code.exe"),
+        )),
+    ):
+        if b_key not in _LAUNCH_CACHE:
+            for c in cands:
+                if c and Path(c).exists():
+                    _LAUNCH_CACHE[b_key] = c
+                    break
+    return idx
+
+
+def _find_local_app_spec(target: str) -> tuple[str, str] | None:
+    """Resolve an app name locally without any LLM or PowerShell call."""
+    key = target.lower().strip()
+    if not key or any(bad in key for bad in ("&&", "||", ";", "|", ">", "<", "`", "$(")):
+        return None
+    if key in _FAST_LAUNCH:
+        return _FAST_LAUNCH[key]
+    idx = warm_local_app_index()
+    if key in idx:
+        return idx[key]
+    # Exact word / substring match on cached local apps
+    matches = [(k, v) for k, v in idx.items() if key in k]
+    if matches:
+        matches.sort(key=lambda kv: len(kv[0]))
+        return matches[0][1]
+    import shutil
+    exe = shutil.which(key)
+    if exe:
+        return ("exe", exe)
+    return None
 
 
 @dataclass
@@ -97,16 +250,105 @@ class ExecutionResult:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+_RE_WAKE_PREFIX = re.compile(
+    r"^(?:hii+|hi|hey+|hello|ok|yo|oye|arey|abee?|suno?|listen|bhai|yaar|chalo)\s+anu[,:\s-]*",
+    re.I,
+)
+_RE_ANU_PREFIX = re.compile(r"^anu[,:\s-]+", re.I)
+_RE_POLITE_PREFIX = re.compile(r"^(?:(?:please|pls|kindly|can\s+you|could\s+you|would\s+you|just)\s+)+", re.I)
+_RE_POLITE_SUFFIX = re.compile(r"\s+(?:please|pls|now|right\s+now|for\s+me|bro|yaar)$", re.I)
+_RE_APP_SUFFIX = re.compile(r"\s+(?:please|pls|now|right\s+now|for\s+me|bro|yaar|kar\s+do|karo)$", re.I)
+_RE_LEADING_ARTICLE = re.compile(r"^(?:the|my|a|an)\s+", re.I)
+
+
 def _strip_wake_prefix(text: str) -> str:
     s = " ".join((text or "").strip().split())
-    s = re.sub(
-        r"^(?:hii+|hi|hey+|hello|ok|yo|oye|arey|abee?|suno?|listen|bhai|yaar|chalo)\s+anu[,:\s-]*",
-        "",
-        s,
-        flags=re.I,
-    )
-    s = re.sub(r"^anu[,:\s-]+", "", s, flags=re.I)
+    s = _RE_WAKE_PREFIX.sub("", s)
+    s = _RE_ANU_PREFIX.sub("", s)
+    s = _RE_POLITE_PREFIX.sub("", s)
+    s = _RE_POLITE_SUFFIX.sub("", s)
     return s.strip(" .!?")
+
+
+_RE_TRAILING_TAB_SITE = re.compile(r"\s+(?:tab|website|site)$", re.I)
+_RE_MULTI_SPLIT = re.compile(
+    r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\band\s+then\b|\bafter\s+that\b|\baur\s+phir\b|\buske\s+baad\b|\bthen\b|\band\b|\baur\b|\bphir\b)\s*",
+    re.I,
+)
+_RE_OPEN_VERB = re.compile(r"^(?:open|launch|start)\s+", re.I)
+_RE_OPEN_HI_VERB = re.compile(r"\s+(?:kholo|khol de|open kar(?:o| do)?)$", re.I)
+_RE_SLEEP = re.compile(
+    r"(?:put\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|system)\s+to\s+sleep"
+    r"|sleep(?:\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|system))?(?:\s+mode)?"
+    r"|(?:laptop|pc|computer|system)\s+(?:ko\s+)?(?:sleep(?:\s+(?:kar(?:o| do)?|mode\s+(?:me|mein)\s+(?:daal|dal)\s*(?:do|de)?))?|sula\s*(?:do|de)))"
+)
+_RE_LOCK = re.compile(
+    r"(?:lock(?:\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|screen|system))?|(?:laptop|pc|screen)\s+lock(?:\s+kar(?:o| do)?)?)"
+)
+_RE_LANG_SWITCH = re.compile(
+    r"(?:(?:speak|talk|reply|chat|respond|switch|change|set)(?:\s+(?:language|to))?(?:\s+(?:in|to))?\s+(hindi|english|hinglish)"
+    r"|(hindi|english|hinglish)\s+(?:mode|language)"
+    r"|(hindi|english|hinglish)\s+(?:mein|me)\s+(?:baat\s+kar(?:o|e)?|bolo|reply\s+kar(?:o|e)?))",
+    re.I,
+)
+_WIN_SHORTCUT_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?:open\s+)?(?:system\s+performance|performance\s+monitor|cpu\s+usage|ram\s+usage|memory\s+usage|ctrl\s*\+\s*shift\s*\+\s*esc)"), "task_manager"),
+    (re.compile(r"(?:show|go\s+to)\s+desktop|minimize\s+all(?:\s+windows)?|sab\s+(?:window\s+)?minimize(?:\s+kar(?:o| do)?)?"), "show_desktop"),
+    (re.compile(r"(?:open\s+)?(?:quick\s+settings|action\s+center|control\s+center)"), "quick_settings"),
+    (re.compile(r"(?:open|show)\s+notifications?"), "notifications"),
+    (re.compile(r"(?:open\s+)?clipboard(?:\s+history)?"), "clipboard_history"),
+    (re.compile(r"(?:take\s+(?:a\s+)?)?screen\s*shot(?:\s+lo|\s+le(?:\s+lo)?)?|snip\s+screen"), "screenshot_snip"),
+    (re.compile(r"(?:open\s+)?run\s+dialog"), "run_dialog"),
+    (re.compile(r"(?:open\s+)?(?:windows\s+search|search\s+pc)"), "windows_search"),
+    (re.compile(r"(?:open\s+)?emoji(?:\s+picker)?"), "emoji_picker"),
+    (re.compile(r"(?:project\s+screen|extend\s+display|duplicate\s+screen)"), "project_screen"),
+    (re.compile(r"(?:switch|next)\s+window|alt\s+tab"), "switch_window"),
+    (re.compile(r"(?:next|agla)\s+desktop"), "next_desktop"),
+    (re.compile(r"(?:previous|prev|pichla)\s+desktop"), "prev_desktop"),
+]
+_FREE_TEXT_INTENTS = frozenset({"play_music", "spotify_play", "memory_save", "memory_search", "memory_forget", "connect_wifi"})
+
+
+def split_commands(text: str) -> list[str]:
+    """Split into several commands only when every part is a known local command.
+
+    Otherwise return the whole text, so the parser or the LLM sees all of it.
+    """
+    parts: list[str] = []
+    opening = False
+    for part in _RE_MULTI_SPLIT.split(_strip_wake_prefix(text)):
+        part = part.strip(" .!?")
+        if not part:
+            continue
+        if opening and CommandParser.parse(part) is None:
+            cand = f"open {part}"
+            if CommandParser.parse(cand) is not None:
+                part = cand
+        cmd = CommandParser.parse(part)
+        if cmd is None:
+            return [text]
+        opening = cmd.intent in ("open_app", "spotify_open")
+        parts.append(part)
+    return parts if len(parts) > 1 else [text]
+
+
+def _clean_app_target(target: str) -> str:
+    t = _RE_LEADING_ARTICLE.sub("", (target or "").strip())
+    t = _RE_APP_SUFFIX.sub("", t).strip()
+    if t.lower() not in _NON_APP_OPEN_TARGETS:
+        t = _RE_TRAILING_TAB_SITE.sub("", t).strip()
+    return t
+
+
+# Fast-path app launch regexes (pre-compiled so first parse is <1ms)
+_RE_FAST_OPEN_SIMPLE = re.compile(r"^(?:open|launch|start)\s+([a-z0-9 ._-]{2,36}?)(?:\s+app)?$")
+_RE_FAST_OPEN_COMP = re.compile(r"^(?:open|launch|start)\s+([a-z0-9 ._-]{2,36}?)(?:\s+app)?\s+(?:and|aur|,|then)\s+(.+)$")
+_RE_FAST_OPEN_HI = re.compile(r"^([a-z0-9 ._-]{2,36}?)\s+(?:kholo|khol de|open kar(?:o| do)?)$")
+_NON_APP_OPEN_TARGETS = frozenset({
+    "new tab", "tab", "history", "browser history", "downloads tab", "browser downloads",
+    "incognito", "private tab", "private window", "dev tools", "devtools", "inspect",
+    "inspect element",
+})
 
 
 class CommandParser:
@@ -121,7 +363,41 @@ class CommandParser:
         # Normalize common synonyms
         norm = low.replace("wi fi", "wifi").replace("wi-fi", "wifi").replace("per cent", "percent")
 
-        # -------------------------------------------------- 0. Local Tab Control (highest priority, target-locked!)
+        # Ultra-fast path for simple app launching (<0.2ms, zero regex-compile overhead)
+        m_fast = _RE_FAST_OPEN_SIMPLE.match(norm)
+        if m_fast:
+            target = _clean_app_target(m_fast.group(1))
+            if target and target not in _NON_APP_OPEN_TARGETS and not target.startswith("spotify "):
+                if target == "spotify":
+                    return Command(intent="spotify_open", mode="action", raw=raw_text)
+                if _find_local_app_spec(target) is not None:
+                    return Command(intent="open_app", mode="action", query="vs code" if target in ("work", "work mode", "coding", "coding mode") else target, raw=raw_text)
+
+        if norm in ("work", "work mode", "start work", "open work", "coding mode", "kaam shuru karo", "kaam karo"):
+            return Command(intent="open_app", mode="action", query="vs code", raw=raw_text)
+
+        m_fast_hi = _RE_FAST_OPEN_HI.match(norm)
+        if m_fast_hi:
+            target = _clean_app_target(m_fast_hi.group(1))
+            if target and target not in _NON_APP_OPEN_TARGETS and "spotify" not in target:
+                if _find_local_app_spec(target) is not None:
+                    return Command(intent="open_app", mode="action", query=target, raw=raw_text)
+            elif target == "spotify":
+                return Command(intent="spotify_open", mode="action", raw=raw_text)
+
+        # -------------------------------------------------- 0. Power & Local Tab Control (highest priority)
+        if _RE_SLEEP.fullmatch(norm):
+            return Command(intent="sleep_pc", raw=raw_text)
+        if _RE_LOCK.fullmatch(norm):
+            return Command(intent="lock_pc", raw=raw_text)
+        m_lang = _RE_LANG_SWITCH.fullmatch(norm)
+        if m_lang:
+            lang = next(g for g in m_lang.groups() if g is not None).lower()
+            return Command(intent="set_language", mode="state", query=lang, raw=raw_text)
+        for rx, sc_name in _WIN_SHORTCUT_RULES:
+            if rx.fullmatch(norm):
+                return Command(intent="win_shortcut", mode="action", query=sc_name, raw=raw_text)
+
         if re.fullmatch(
             r"(?:close\s+(?:this|the|current|active)?\s*tab|(?:is|ye|yeh)\s+tab\s+(?:ko\s+)?band(?:\s+kar(?:o| do)?)?|tab\s+band(?:\s+kar(?:o| do)?)?)",
             norm,
@@ -135,8 +411,65 @@ class CommandParser:
             return Command(intent="tab_shortcut", mode="action", query="next_tab", raw=raw_text)
         if re.fullmatch(r"(?:previous|prev|last)\s+tab|pichla\s+tab", norm):
             return Command(intent="tab_shortcut", mode="action", query="prev_tab", raw=raw_text)
+        if re.fullmatch(r"(?:hard|force)\s+(?:refresh|reload)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="hard_refresh", raw=raw_text)
         if re.fullmatch(r"(?:refresh|reload)(?:\s+(?:this|the|current)?\s*tab|\s+page)?", norm):
             return Command(intent="tab_shortcut", mode="action", query="refresh", raw=raw_text)
+        # Fullscreen & basic video/browser shortcuts (English + Hinglish)
+        if re.fullmatch(r"(?:exit|close|leave|quit|stop)\s+browser\s+full\s*screen", norm):
+            return Command(intent="tab_shortcut", mode="action", query="fullscreen_browser", raw=raw_text)
+        if re.fullmatch(r"(?:exit|close|leave|quit|stop)\s+full\s*screen|full\s*screen\s+(?:band|off|hat(?:ao|a do)|exit)(?:\s+kar(?:o| do)?)?|normal\s+screen|unfull\s*screen|chh?ota\s+screen", norm):
+            return Command(intent="tab_shortcut", mode="action", query="exit_fullscreen", raw=raw_text)
+        if re.fullmatch(r"(?:browser\s+full\s*screen|press\s+f11|f11)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="fullscreen_browser", raw=raw_text)
+        if re.fullmatch(r"(?:video\s+full\s*screen|full\s*screen\s+video|press\s+f)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="fullscreen_video", raw=raw_text)
+        if re.fullmatch(r"(?:make\s+(?:it\s+)?|go\s+)?full\s*screen(?:\s+kar(?:o| do)?)?|bada\s+screen(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="fullscreen_auto", raw=raw_text)
+        if re.fullmatch(r"(?:pause|resume|play\s*/?\s*pause)\s+(?:the\s+)?video|video\s+(?:pause|resume|roko)(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="play_pause_video", raw=raw_text)
+        if re.fullmatch(r"(?:mute|unmute)\s+(?:the\s+)?video|video\s+(?:mute|unmute)(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="mute_video", raw=raw_text)
+        if re.fullmatch(r"(?:toggle\s+|turn\s+on\s+|turn\s+off\s+)?(?:captions|subtitles|cc)(?:\s+(?:on|off|chalu|band))?(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="captions_toggle", raw=raw_text)
+        if re.fullmatch(r"(?:theater|theatre)\s+mode(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="theater_mode", raw=raw_text)
+        if re.fullmatch(r"mini\s*player(?:\s+kar(?:o| do)?)?|picture\s+in\s+picture", norm):
+            return Command(intent="tab_shortcut", mode="action", query="miniplayer", raw=raw_text)
+        if re.fullmatch(r"(?:skip|forward|seek\s+forward)(?:\s+10\s*s(?:ec(?:onds?)?)?)?|10\s*second(?:s)?\s+(?:aage|forward)(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="seek_forward", raw=raw_text)
+        if re.fullmatch(r"(?:rewind|backward|seek\s+back(?:ward)?)(?:\s+10\s*s(?:ec(?:onds?)?)?)?|10\s*second(?:s)?\s+(?:pich+e|pe+che|back)(?:\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="seek_backward", raw=raw_text)
+        if re.fullmatch(r"(?:go\s+)?back(?:\s+page)?|pich+e\s+jao|pe+che\s+jao", norm):
+            return Command(intent="tab_shortcut", mode="action", query="back", raw=raw_text)
+        if re.fullmatch(r"(?:go\s+)?forward(?:\s+page)?|aage\s+jao", norm):
+            return Command(intent="tab_shortcut", mode="action", query="forward", raw=raw_text)
+        if re.fullmatch(r"(?:focus\s+)?(?:address|url|search)\s+bar", norm):
+            return Command(intent="tab_shortcut", mode="action", query="address_bar", raw=raw_text)
+        if re.fullmatch(r"zoom\s+in|page\s+bada\s+kar(?:o| do)?|text\s+bada\s+kar(?:o| do)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="zoom_in", raw=raw_text)
+        if re.fullmatch(r"zoom\s+out|page\s+chh?ota\s+kar(?:o| do)?|text\s+chh?ota\s+kar(?:o| do)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="zoom_out", raw=raw_text)
+        if re.fullmatch(r"(?:reset|normal|default)\s+zoom", norm):
+            return Command(intent="tab_shortcut", mode="action", query="zoom_reset", raw=raw_text)
+        if re.fullmatch(r"bookmark(?:\s+(?:this\s+)?page|\s+tab|\s+kar(?:o| do)?)?", norm):
+            return Command(intent="tab_shortcut", mode="action", query="bookmark", raw=raw_text)
+        if re.fullmatch(r"(?:open\s+|show\s+)?(?:browser\s+)?history|history\s+khol(?:o| de)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="history", raw=raw_text)
+        if re.fullmatch(r"(?:open\s+|show\s+)?(?:browser\s+downloads|downloads\s+tab)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="downloads_tab", raw=raw_text)
+        if re.fullmatch(r"(?:open\s+)?(?:incognito|private\s+(?:tab|window))|incognito\s+khol(?:o| de)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="incognito", raw=raw_text)
+        if re.fullmatch(r"(?:open\s+)?(?:dev\s*tools|inspect(?:\s+element)?)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="devtools", raw=raw_text)
+        if re.fullmatch(r"(?:scroll\s+(?:to\s+)?top|go\s+to\s+top|upar\s+jao|sabse\s+upar)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="scroll_top", raw=raw_text)
+        if re.fullmatch(r"(?:scroll\s+(?:to\s+)?(?:bottom|footer)|go\s+to\s+(?:bottom|footer)|ne+che\s+jao|nich+e\s+jao|sabse\s+ne+che)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="scroll_bottom", raw=raw_text)
+        if re.fullmatch(r"(?:scroll\s+down|page\s+down|thoda\s+ne+che)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="page_down", raw=raw_text)
+        if re.fullmatch(r"(?:scroll\s+up|page\s+up|thoda\s+upar)", norm):
+            return Command(intent="tab_shortcut", mode="action", query="page_up", raw=raw_text)
 
         # -------------------------------------------------- 0b. TTS Speaking Speed
         if re.fullmatch(r"(?:speak\s+at\s+)?double\s+speed|speak\s+2x|2x\s+speed", norm):
@@ -293,6 +626,42 @@ class CommandParser:
         if re.fullmatch(r"(?:play the first result|play first result|play first one|play it)", norm):
             return Command(intent="play_music", mode="action", query="__first_cached__", raw=raw_text)
 
+        # -------------------------------------------------- 7b. Jarvis-Style Spotify Voice Control (Zero LLM)
+        m = re.match(
+            r"(?:open|launch|start)\s+spotify\s+(?:and|&|then|,)?\s*(?:play|search\s+(?:and\s+)?play|put\s+on)\s+(.+)",
+            cleaned,
+            flags=re.I,
+        )
+        if m:
+            return Command(intent="spotify_play", mode="action", query=m.group(1).strip(" .!?"), raw=raw_text)
+        m = re.match(
+            r"spotify\s+(?:kholo|khol\s+de|open\s+kar(?:o| do)?)\s+(?:aur|and|,)?\s*(?:play\s+)?(.+?)(?:\s+(?:chalao|chala\s+de|chala\s+do|laga\s+de|laga\s+do|bajao|play\s+kar(?:o| do)?))?$",
+            cleaned,
+            flags=re.I,
+        )
+        if m and m.group(1).strip():
+            return Command(intent="spotify_play", mode="action", query=m.group(1).strip(" .!?"), raw=raw_text)
+        m = re.search(
+            r"(?:search\s+(?:on\s+)?spotify\s+(?:for\s+|and\s+play\s+)?|play\s+on\s+spotify\s+)(.+)",
+            cleaned,
+            flags=re.I,
+        )
+        if m:
+            q = re.sub(r"\s+and\s+play$", "", m.group(1).strip(" .!?"), flags=re.I).strip()
+            return Command(intent="spotify_play", mode="action", query=q, raw=raw_text)
+        m = re.match(r"play\s+(.+?)\s+(?:on|in)\s+spotify$", cleaned, flags=re.I)
+        if m:
+            return Command(intent="spotify_play", mode="action", query=m.group(1).strip(" .!?"), raw=raw_text)
+        m = re.match(
+            r"spotify\s+(?:pe|par)\s+(.+?)\s*(?:laga(?:\s+de|\s+do|o)?|chala(?:o|\s+de|\s+do)?|baja(?:o|\s+de|\s+do)?|play(?:\s+kar(?:o| do)?)?)$",
+            cleaned,
+            flags=re.I,
+        )
+        if m:
+            return Command(intent="spotify_play", mode="action", query=m.group(1).strip(" .!?"), raw=raw_text)
+        if re.fullmatch(r"(?:open|launch|start|focus|show)\s+spotify|spotify\s+khol(?:o| de)", norm):
+            return Command(intent="spotify_open", mode="action", raw=raw_text)
+
         # -------------------------------------------------- 8. Zero-Confirmation YouTube Music
         # e.g. "search on youtube and play believer", "youtube pe believer laga de", "play arijit singh songs"
         m = re.search(r"(?:search\s+(?:on\s+)?youtube\s+(?:and\s+)?play|play\s+on\s+youtube)\s+(.+)", cleaned, flags=re.I)
@@ -312,20 +681,89 @@ class CommandParser:
         if re.fullmatch(r"(?:gaana|song|music)\s+(?:bajao|chala(?:o| de| do)|laga(?:o| de| do))", norm):
             return Command(intent="play_music", mode="action", query="trending Hindi songs", raw=raw_text)
 
-        # -------------------------------------------------- 9. Fast App / Settings / Folder Launcher
+        # -------------------------------------------------- 9. Fast App / Settings / Folder Launcher (with optional parallel followup)
+        m_comp = re.match(
+            r"^(?:open|launch|start)\s+([a-z0-9 ._-]{2,36}?)(?:\s+app)?\s+(?:and|aur|,|then)\s+(.+)$",
+            norm,
+        )
+        if m_comp:
+            target = m_comp.group(1).strip()
+            followup = m_comp.group(2).strip()
+            if target == "spotify":
+                return Command(intent="spotify_open", mode="action", raw=raw_text, extra={"followup": followup})
+            if _find_local_app_spec(target) is not None:
+                return Command(intent="open_app", mode="action", query=target, raw=raw_text, extra={"followup": followup})
+
         m = re.fullmatch(r"(?:open|launch|start)\s+(.+?)(?:\s+app)?", norm)
         if m:
             target = m.group(1).strip()
-            if target in _FAST_LAUNCH:
+            if _find_local_app_spec(target) is not None:
                 return Command(intent="open_app", mode="action", query=target, raw=raw_text)
 
         m = re.fullmatch(r"(.+?)\s+(?:kholo|khol de|open kar(?:o| do)?)", norm)
         if m:
             target = m.group(1).strip()
-            if target in _FAST_LAUNCH:
+            if target == "spotify":
+                return Command(intent="spotify_open", mode="action", raw=raw_text)
+            if _find_local_app_spec(target) is not None:
                 return Command(intent="open_app", mode="action", query=target, raw=raw_text)
 
         return None
+
+    @staticmethod
+    def parse_multi(raw_text: str) -> tuple[list[Command], str]:
+        """Parse single or multi-task commands (e.g. 'open gfg and code chef and codeforces and youtube tab').
+
+        Returns (commands, remaining_llm_followup).
+        """
+        cleaned = _strip_wake_prefix(raw_text)
+        if not cleaned:
+            return [], ""
+
+        # Fast path when there are no conjunctions
+        if not _RE_MULTI_SPLIT.search(cleaned):
+            single = CommandParser.parse(raw_text)
+            if single is None:
+                return [], ""
+            fu = str((single.extra or {}).get("followup") or "").strip()
+            return [single], fu
+
+        # Check if it's a single holistic intent (e.g. 'open spotify and play X' or 'remember A and B')
+        single = CommandParser.parse(raw_text)
+        if single is not None and single.intent in ("spotify_play", "play_music", "memory_save", "memory_search"):
+            return [single], ""
+
+        parts = [p.strip(" .!?") for p in _RE_MULTI_SPLIT.split(cleaned) if p.strip(" .!?")]
+        if len(parts) <= 1:
+            if single is None:
+                return [], ""
+            fu = str((single.extra or {}).get("followup") or "").strip()
+            return [single], fu
+
+        cmds: list[Command] = []
+        followups: list[str] = []
+        inherit_open = False
+        for part in parts:
+            c = CommandParser.parse(part)
+            if c is not None and not (c.extra or {}).get("followup"):
+                cmds.append(c)
+                if c.intent in ("open_app", "spotify_open") or _RE_OPEN_VERB.match(part) or _RE_OPEN_HI_VERB.search(part):
+                    inherit_open = True
+                continue
+            if inherit_open:
+                c_open = CommandParser.parse(f"open {part}")
+                if c_open is not None and c_open.intent in ("open_app", "spotify_open"):
+                    cmds.append(c_open)
+                    continue
+            followups.append(part)
+
+        if not cmds:
+            if single is not None:
+                fu = str((single.extra or {}).get("followup") or "").strip()
+                return [single], fu
+            return [], ""
+
+        return cmds, " and ".join(followups).strip()
 
 
 class CommandValidator:
@@ -350,7 +788,7 @@ class CommandValidator:
 
 def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = "") -> ExecutionResult:
     key = name.lower().strip()
-    spec = _FAST_LAUNCH.get(key)
+    spec = _find_local_app_spec(key)
     if not spec:
         return ExecutionResult(False, "open_app", f"Unknown quick app '{name}'.", kind="error")
     kind, val = spec
@@ -358,20 +796,52 @@ def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = ""
         try:
             if kind == "uri":
                 os.startfile(val)  # type: ignore[attr-defined]
+            elif kind == "lnk":
+                os.startfile(val)  # type: ignore[attr-defined]
+            elif kind == "uwp":
+                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{val}"], creationflags=_CREATE_NO_WINDOW)
             elif kind == "folder":
                 p = Path(val)
                 if not p.exists() and key == "desktop":
                     p = Path.home() / "Desktop"
                 os.startfile(str(p))  # type: ignore[attr-defined]
             elif kind == "url":
-                open_url_in_browser(val, default_browser)
+                exe = _LAUNCH_CACHE.get(default_browser)
+                if exe:
+                    subprocess.Popen([exe, val])
+                else:
+                    from .tools.desktop import open_url_in_browser
+                    open_url_in_browser(val, default_browser)
             elif kind == "browser":
-                exe = _LAUNCH_CACHE.get(val) or find_browser_exe(val)
+                exe = _LAUNCH_CACHE.get(val)
+                if not exe:
+                    from .tools.desktop import find_browser_exe
+                    exe = find_browser_exe(val)
                 if exe:
                     _LAUNCH_CACHE[val] = exe
                     subprocess.Popen([exe])
                 else:
                     subprocess.Popen(["cmd", "/c", "start", "", val], creationflags=_CREATE_NO_WINDOW)
+            elif kind == "vscode":
+                exe = _LAUNCH_CACHE.get("vscode")
+                if not exe:
+                    import shutil
+                    local_app = os.environ.get("LOCALAPPDATA", "")
+                    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+                    for cand in (
+                        str(Path(local_app) / r"Programs\Microsoft VS Code\Code.exe"),
+                        str(Path(prog_files) / r"Microsoft VS Code\Code.exe"),
+                        shutil.which("code"),
+                    ):
+                        if cand and Path(cand).exists():
+                            exe = str(cand)
+                            break
+                    if exe:
+                        _LAUNCH_CACHE["vscode"] = exe
+                if exe:
+                    subprocess.Popen([exe], creationflags=_CREATE_NO_WINDOW)
+                else:
+                    subprocess.Popen(["cmd", "/c", "start", "", "code"], creationflags=_CREATE_NO_WINDOW)
             else:
                 exe = _LAUNCH_CACHE.get(val)
                 if not exe:
@@ -394,7 +864,23 @@ class CommandEngine:
     def route(self, text: str) -> Command | None:
         t0_req = new_request_id()
         with tracker.measure("intent.route", req_id=t0_req):
-            return CommandParser.parse(text)
+            cmd = CommandParser.parse(text)
+            if cmd and cmd.intent not in _FREE_TEXT_INTENTS and len(_RE_MULTI_SPLIT.split(text.strip(" ,.!?"))) > 1:
+                return None
+            return cmd
+
+    def route_multi(self, text: str) -> tuple[list[Command], str]:
+        t0_req = new_request_id()
+        with tracker.measure("intent.route_multi", req_id=t0_req):
+            return CommandParser.parse_multi(text)
+
+    def try_execute_command(self, cmd: Command, req_id: str = "", target: BrowserTarget | None = None) -> ExecutionResult:
+        rid = req_id or new_request_id()
+        ok, why = CommandValidator.validate(cmd)
+        if not ok:
+            return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
+        with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
+            return self._execute(cmd, rid, target=target)
 
     def try_execute(self, text: str, req_id: str = "", target: BrowserTarget | None = None) -> ExecutionResult | None:
         rid = req_id or new_request_id()
@@ -413,8 +899,27 @@ class CommandEngine:
     def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None) -> ExecutionResult:
         intent = cmd.intent
 
+        if intent in ("sleep_pc", "lock_pc"):
+            from . import power
+            getattr(power, intent)()
+            msg = "Going to sleep." if intent == "sleep_pc" else "Locked."
+            return ExecutionResult(True, intent, msg)
+
+        if intent == "win_shortcut":
+            from . import power
+            ok, msg = power.run_win_shortcut(cmd.query)
+            return ExecutionResult(ok, intent, msg, caption=msg, kind="completed" if ok else "error")
+
+        if intent == "set_language":
+            return ExecutionResult(
+                True, intent, f"Switching language to {cmd.query}.",
+                kind="language",
+                data={"language": cmd.query},
+            )
+
         # --- Target-locked Browser Tab Control (zero LLM, never closes wrong tab!)
         if intent == "close_tab":
+            from .tab_control import close_captured_tab
             r = close_captured_tab(target=target, req_id=rid)
             if not r.get("ok"):
                 return ExecutionResult(False, intent, r.get("error", "Could not close tab."), kind="error", data=r)
@@ -423,6 +928,7 @@ class CommandEngine:
             return ExecutionResult(True, intent, f"Closed {short}.", caption=f"Closed tab: {short}", data=r)
 
         if intent == "tab_shortcut":
+            from .tab_control import browser_tab_shortcut
             r = browser_tab_shortcut(cmd.query, target=target, req_id=rid)
             if not r.get("ok"):
                 return ExecutionResult(False, intent, r.get("error", "Tab action failed."), kind="error", data=r)
@@ -446,6 +952,12 @@ class CommandEngine:
             )
 
         # --- Volume
+        if intent in ("get_volume", "set_volume", "adjust_volume", "mute_volume", "unmute_volume",
+                      "get_brightness", "set_brightness", "adjust_brightness",
+                      "get_wifi", "wifi", "connect_wifi",
+                      "get_bluetooth", "bluetooth",
+                      "get_dnd", "dnd"):
+            from . import system_control as sc
         if intent == "get_volume":
             r = sc.get_volume(rid)
             if not r.get("ok"):
@@ -533,8 +1045,28 @@ class CommandEngine:
                 return ExecutionResult(False, intent, r.get("error", "Failed to change Do Not Disturb."), kind="error", data=r)
             return ExecutionResult(True, intent, f"Do Not Disturb turned {r['state']}.", data=r)
 
+        # --- Jarvis-Style Spotify (async window reuse, UIA/Quick Search, no confirmation!)
+        if intent == "spotify_open":
+            from .spotify_service import spotify_service
+            r = spotify_service.open_or_focus(req_id=rid, wait_for_window=False)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Could not open Spotify."), kind="error", data=r)
+            msg = "Focused Spotify." if r.get("reused_window") else "Opened Spotify."
+            return ExecutionResult(True, intent, msg, caption=msg, data=r)
+
+        if intent == "spotify_play":
+            from .spotify_service import spotify_service
+            r = spotify_service.play(cmd.query, req_id=rid, default_browser=self.default_browser)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Could not play on Spotify."), kind="error", data=r)
+            title = r.get("title", cmd.query)
+            return ExecutionResult(
+                True, intent, f"Playing {title} on Spotify.", caption=f"Spotify · {title}", kind="music", data=r
+            )
+
         # --- Zero-confirmation YouTube music
         if intent == "play_music":
+            from .music_service import music_service
             if cmd.query == "__first_cached__":
                 r = music_service.next_result(rid, self.default_browser) if music_service.is_playing() else {"ok": False, "error": "Say a song name to play."}
             else:
@@ -545,19 +1077,26 @@ class CommandEngine:
             return ExecutionResult(True, intent, f"Playing {title}.", caption=f"Playing {title}", kind="music", data=r)
 
         if intent == "media_control":
+            from .music_service import music_service
+            from .spotify_service import spotify_service
             if cmd.query == "stop":
                 music_service.stop()
+                spotify_service.media_key("stop")
                 return ExecutionResult(True, intent, "Music stopped.")
             if cmd.query == "next":
-                r = music_service.next_result(rid, self.default_browser)
+                if music_service.is_playing():
+                    r = music_service.next_result(rid, self.default_browser)
+                    if r.get("ok"):
+                        return ExecutionResult(True, intent, f"Playing {r['title']}.", kind="music", data=r)
+                spotify_service.media_key("next")
+                return ExecutionResult(True, intent, "Skipped to next song.")
+            if music_service.is_playing():
+                r = music_service.pause_resume()
                 if r.get("ok"):
-                    return ExecutionResult(True, intent, f"Playing {r['title']}.", kind="music", data=r)
-                return ExecutionResult(False, intent, r.get("error", "No next song."), kind="error")
-            r = music_service.pause_resume()
-            if r.get("ok"):
-                st = "Paused" if r.get("paused") else "Resumed"
-                return ExecutionResult(True, intent, f"{st} {r.get('title', 'music')}.", kind="music", data=r)
-            return ExecutionResult(False, intent, r.get("error", "Nothing playing."), kind="error")
+                    st = "Paused" if r.get("paused") else "Resumed"
+                    return ExecutionResult(True, intent, f"{st} {r.get('title', 'music')}.", kind="music", data=r)
+            spotify_service.media_key("play_pause")
+            return ExecutionResult(True, intent, "Toggled playback.")
 
         # --- Fast App Launch
         if intent == "open_app":

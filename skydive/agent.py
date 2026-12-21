@@ -1,6 +1,7 @@
 """The agent loop: LLM provider + tools + memory, with streaming and a hard step limit."""
 from __future__ import annotations
 
+import threading
 from typing import Callable
 
 from . import tools
@@ -17,35 +18,44 @@ class Agent:
         tools.load_all()
         self.provider = provider or make_provider(ctx.settings)
         self.recap = ctx.memory.recent_messages(6)  # previous session, loaded once
+        self._chat_lock = threading.RLock()
 
     def chat(self, user_text: str, on_text: Callable[[str], None] | None = None,
              on_tool: Callable[[str, dict], None] | None = None) -> str:
-        p = self.provider
-        p.trim(self.ctx.settings.history_messages)
-        p.add_user(user_text)
-        self.ctx.memory.log_message("user", user_text)
-        if hasattr(self.ctx.memory, "engine"):
-            self.ctx.memory.engine.extract_async(user_text, source="chat")
-        return self._run_loop(on_text=on_text, on_tool=on_tool, user_query=user_text)
+        with self._chat_lock:
+            p = self.provider
+            p.trim(self.ctx.settings.history_messages)
+            p.add_user(user_text)
+            self.ctx.memory.log_message("user", user_text)
+            if hasattr(self.ctx.memory, "engine"):
+                self.ctx.memory.engine.extract_async(user_text, source="chat")
+            return self._run_loop(on_text=on_text, on_tool=on_tool, user_query=user_text)
 
     def chat_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav",
                    on_text: Callable[[str], None] | None = None,
                    on_tool: Callable[[str, dict], None] | None = None) -> str:
         """Send raw spoken audio directly to Gemini so voice -> tools -> voice runs in one stream."""
-        p = self.provider
-        p.trim(self.ctx.settings.history_messages)
-        lang = (getattr(self.ctx.settings, "language", "hinglish") or "hinglish").lower()
-        hint = (
-            "Listen to the user's voice command and execute any requested action immediately using tools, "
-            "then reply briefly in " + ("clear English only." if lang == "english" else "natural Hinglish (Roman script) or English only.")
-            + " If the user only says silence or background noise, reply with NO_SPEECH."
-        )
-        if hasattr(p, "add_user_audio"):
-            p.add_user_audio(audio_bytes, mime_type=mime_type, hint=hint)
-        else:
-            p.add_user(hint)
-        self.ctx.memory.log_message("user", "[voice message]")
-        return self._run_loop(on_text=on_text, on_tool=on_tool)
+        with self._chat_lock:
+            p = self.provider
+            p.trim(self.ctx.settings.history_messages)
+            lang = (getattr(self.ctx.settings, "language", "hinglish") or "hinglish").lower()
+            if lang == "english":
+                lang_instr = "clear English only."
+            elif lang == "hindi":
+                lang_instr = "natural Hindi (Devanagari script) only."
+            else:
+                lang_instr = "natural Hinglish (Roman script) or English only."
+            hint = (
+                "Listen to the user's voice command and execute any requested action immediately using tools, "
+                "then reply briefly in " + lang_instr
+                + " If the user only says silence or background noise, reply with NO_SPEECH."
+            )
+            if hasattr(p, "add_user_audio"):
+                p.add_user_audio(audio_bytes, mime_type=mime_type, hint=hint)
+            else:
+                p.add_user(hint)
+            self.ctx.memory.log_message("user", "[voice message]")
+            return self._run_loop(on_text=on_text, on_tool=on_tool)
 
     def _run_loop(self, on_text: Callable[[str], None] | None = None,
                   on_tool: Callable[[str, dict], None] | None = None,

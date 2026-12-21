@@ -85,6 +85,16 @@ FREE_PROVIDERS: dict[str, dict[str, Any]] = {
         "signup_url": "https://console.mistral.ai/api-keys/",
         "note": "Free Experiment tier · Fast & clean",
     },
+    "ollama": {
+        "label": "Ollama (Local LLM)",
+        "base_url": "http://localhost:11434/v1",
+        "env_key": "",
+        "model_env": "SKYDIVE_OLLAMA_MODEL",
+        "default_model": "qwen3.5:4b",
+        "fast_models": ["qwen3.5:4b", "llama3.2", "qwen2.5:3b"],
+        "signup_url": "https://ollama.com",
+        "note": "100% local & private · Zero API rate limits",
+    },
     "custom": {
         "label": "Custom (OpenAI-compat)",
         "base_url": "",
@@ -175,8 +185,8 @@ class GeminiProvider(Provider):
                 if code == 404 and self.model != "gemini-3.5-flash-lite" and not streamed:
                     self.model = "gemini-3.5-flash-lite"
                     continue
-                if code in self.RETRY_CODES and not streamed and attempt < 3:
-                    time.sleep(2 ** (attempt + 1))  # 2s, 4s, 8s - free tier rate limits
+                if code in self.RETRY_CODES and not streamed and attempt < 1:
+                    time.sleep(0.25)
                     continue
                 raise
         turn = Turn()
@@ -434,6 +444,12 @@ def make_provider(settings, provider_name: str | None = None, model_override: st
             return GeminiProvider(settings.gemini_api_key, model_override or settings.gemini_model, settings.max_tokens)
         except ImportError:
             raise RuntimeError("Package 'google-genai' is not installed. Run: pip install -r requirements.txt")
+
+    if name == "ollama":
+        meta = FREE_PROVIDERS["ollama"]
+        base_url = getattr(settings, "ollama_base_url", "") or meta["base_url"]
+        model = model_override or settings.get_model("ollama") or meta["default_model"]
+        return OpenAICompatProvider("ollama", "ollama", model, base_url, settings.max_tokens)
 
     if name in ("groq", "deepseek", "openrouter", "cerebras", "mistral", "custom"):
         meta = FREE_PROVIDERS[name]

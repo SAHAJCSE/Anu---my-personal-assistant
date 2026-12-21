@@ -91,5 +91,37 @@ class LatencyTracker:
             )
         return "\n".join(lines)
 
+    @staticmethod
+    def snapshot_resources() -> dict[str, float]:
+        """Return current process RAM (MB), CPU (%), and thread count via psutil."""
+        try:
+            import os
+            import psutil
+            proc = psutil.Process(os.getpid())
+            rss_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
+            cpu_pct = round(proc.cpu_percent(interval=0.0), 2)
+            threads = float(proc.num_threads())
+            return {"rss_mb": rss_mb, "cpu_pct": cpu_pct, "threads": threads}
+        except Exception:
+            return {"rss_mb": 0.0, "cpu_pct": 0.0, "threads": float(threading.active_count())}
+
+
+def init_optional_monitoring(sentry_dsn: str = "") -> dict[str, bool]:
+    """Initialize optional Sentry / OpenTelemetry if installed and configured."""
+    status = {"sentry": False, "opentelemetry": False}
+    if sentry_dsn:
+        try:
+            import sentry_sdk
+            sentry_sdk.init(dsn=sentry_dsn, traces_sample_rate=0.1)
+            status["sentry"] = True
+        except Exception:
+            pass
+    try:
+        import opentelemetry  # noqa: F401
+        status["opentelemetry"] = True
+    except Exception:
+        pass
+    return status
+
 
 tracker = LatencyTracker()

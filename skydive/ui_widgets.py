@@ -14,8 +14,8 @@ def hex_to_colorref(h: str) -> int:
     return r | (g << 8) | (b << 16)
 
 
-def apply_smooth_window(win: tk.Misc, border_hex: str = "#b8d0ef") -> None:
-    """Apply native Windows 11 DWM rounded corners & smooth anti-aliased border."""
+def apply_smooth_window(win: tk.Misc, border_hex: str = "") -> None:
+    """Apply native Windows 11 DWM rounded corners (borderless by default)."""
     if not sys.platform.startswith("win"):
         return
     try:
@@ -25,8 +25,9 @@ def apply_smooth_window(win: tk.Misc, border_hex: str = "#b8d0ef") -> None:
         # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
         pref = ctypes.c_int(2)
         dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
-        # DWMWA_BORDER_COLOR = 34
-        col = ctypes.c_int(hex_to_colorref(border_hex))
+        # DWMWA_BORDER_COLOR = 34; 0xFFFFFFFE = DWMWA_COLOR_NONE (borderless)
+        col_val = hex_to_colorref(border_hex) if border_hex and border_hex.lower() != "none" else 0xFFFFFFFE
+        col = ctypes.c_uint(col_val)
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), ctypes.sizeof(col))
     except Exception:
         pass
@@ -356,3 +357,85 @@ class OrbCanvas(tk.Canvas):
         r_in = 5 + pulse * 1.8
         self.create_oval(cx - r_out, cy - r_out, cx + r_out, cy + r_out, fill="", outline=self._c2, width=2)
         self.create_oval(cx - r_in, cy - r_in, cx + r_in, cy + r_in, fill=self._c1, outline="")
+
+
+class RoundedButton(tk.Canvas):
+    """Minimal rounded pill button with smooth hover/active state transitions."""
+
+    def __init__(
+        self,
+        parent,
+        text: str,
+        command: Callable[[], None] | None = None,
+        bg: str = "#eaf1fb",
+        hover_bg: str = "#d9e8fb",
+        active_bg: str = "#c4daf7",
+        fg: str = "#0b224a",
+        border: str = "#c4d6ef",
+        parent_bg: str = "#f8fbff",
+        radius: int = 12,
+        padx: int = 12,
+        pady: int = 5,
+        font=("Segoe UI Semibold", 8),
+        width: int | None = None,
+        height: int | None = None,
+    ):
+        self._text = text
+        self._cmd = command
+        self._bg = bg
+        self._hover_bg = hover_bg
+        self._active_bg = active_bg
+        self._fg = fg
+        self._border = border
+        self._radius = radius
+        self._font = font
+        self._hovered = False
+        self._pressed = False
+
+        est_w = width or max(52, len(text) * 7 + padx * 2)
+        est_h = height or (24 + pady)
+        super().__init__(parent, width=est_w, height=est_h, bg=parent_bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._btn_w = est_w
+        self._btn_h = est_h
+        self._draw()
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def configure_colors(self, bg: str | None = None, fg: str | None = None, hover_bg: str | None = None) -> None:
+        if bg is not None:
+            self._bg = bg
+        if fg is not None:
+            self._fg = fg
+        if hover_bg is not None:
+            self._hover_bg = hover_bg
+        self._draw()
+
+    def _draw(self) -> None:
+        self.delete("all")
+        fill = self._active_bg if self._pressed else (self._hover_bg if self._hovered else self._bg)
+        draw_round_rect(self, 1, 1, self._btn_w - 1, self._btn_h - 1, r=self._radius, fill=fill, outline=self._border, width=1)
+        self.create_text(self._btn_w / 2, self._btn_h / 2, text=self._text, fill=self._fg, font=self._font)
+
+    def _on_enter(self, _e=None) -> None:
+        self._hovered = True
+        self._draw()
+
+    def _on_leave(self, _e=None) -> None:
+        self._hovered = False
+        self._pressed = False
+        self._draw()
+
+    def _on_press(self, _e=None) -> None:
+        self._pressed = True
+        self._draw()
+
+    def _on_release(self, event=None) -> None:
+        was_pressed = self._pressed
+        self._pressed = False
+        self._draw()
+        if was_pressed and self._cmd:
+            if event is None or (0 <= event.x <= self._btn_w and 0 <= event.y <= self._btn_h):
+                self._cmd()

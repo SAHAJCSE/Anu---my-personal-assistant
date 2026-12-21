@@ -275,7 +275,7 @@ class SpotifyService:
         with self._lock:
             self._gen += 1
 
-    def open_or_focus(self, req_id: str = "") -> dict[str, Any]:
+    def open_or_focus(self, req_id: str = "", wait_for_window: bool = True) -> dict[str, Any]:
         """Activate existing Spotify window if open, else launch Spotify desktop app."""
         with tracker.measure("spotify.open_or_focus", req_id=req_id):
             hit = find_spotify_window()
@@ -288,6 +288,8 @@ class SpotifyService:
             if method == "missing":
                 open_url_in_browser("https://open.spotify.com", "brave")
                 return {"ok": True, "hwnd": 0, "title": "Spotify Web", "reused_window": False, "method": "web_fallback"}
+            if not wait_for_window:
+                return {"ok": True, "hwnd": 0, "title": "Spotify", "reused_window": False, "method": method}
             deadline = time.monotonic() + 12.0
             while time.monotonic() < deadline:
                 hit = find_spotify_window()

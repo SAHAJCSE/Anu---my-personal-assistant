@@ -266,3 +266,61 @@ def test_speaker_rate_to_pyttsx3_scales():
     assert s._rate_to_pyttsx3() == 270
     s.rate = "+100%"
     assert s._rate_to_pyttsx3() == 360
+
+
+@pytest.mark.parametrize(
+    "text, exp_action",
+    [
+        ("full screen", "fullscreen_auto"),
+        ("full screen karo", "fullscreen_auto"),
+        ("bada screen", "fullscreen_auto"),
+        ("video full screen", "fullscreen_video"),
+        ("browser full screen", "fullscreen_browser"),
+        ("exit full screen", "exit_fullscreen"),
+        ("full screen band karo", "exit_fullscreen"),
+        ("pause video", "play_pause_video"),
+        ("mute video", "mute_video"),
+        ("captions on", "captions_toggle"),
+        ("subtitles band karo", "captions_toggle"),
+        ("theater mode", "theater_mode"),
+        ("mini player", "miniplayer"),
+        ("10 second aage", "seek_forward"),
+        ("10 second piche", "seek_backward"),
+        ("go back", "back"),
+        ("peeche jao", "back"),
+        ("go forward", "forward"),
+        ("zoom in", "zoom_in"),
+        ("zoom out", "zoom_out"),
+        ("reset zoom", "zoom_reset"),
+        ("bookmark this page", "bookmark"),
+        ("open history", "history"),
+        ("incognito kholo", "incognito"),
+        ("scroll bottom", "scroll_bottom"),
+        ("upar jao", "scroll_top"),
+        ("hard refresh", "hard_refresh"),
+        ("devtools", "devtools"),
+    ],
+)
+def test_parse_browser_and_video_shortcuts(text: str, exp_action: str):
+    cmd = CommandParser.parse(text)
+    assert cmd is not None, f"Failed to parse: {text!r}"
+    assert cmd.intent == "tab_shortcut"
+    assert cmd.query == exp_action
+
+
+def test_fullscreen_auto_presses_f_on_youtube_and_f11_on_normal_page():
+    fake_pg = SimpleNamespace(press=MagicMock(), hotkey=MagicMock())
+    yt = tc.BrowserTarget(hwnd=1, window_title="Believer - YouTube - Brave", browser="brave", tab_title="Believer - YouTube", captured_at=0.0)
+    lc = tc.BrowserTarget(hwnd=2, window_title="LeetCode - Brave", browser="brave", tab_title="LeetCode", captured_at=0.0)
+    with (
+        patch.dict("sys.modules", {"pyautogui": fake_pg}),
+        patch("skydive.tools.gui._force_foreground"),
+        patch("time.sleep"),
+    ):
+        r1 = tc.browser_tab_shortcut("fullscreen_auto", target=yt)
+        r2 = tc.browser_tab_shortcut("fullscreen_auto", target=lc)
+    assert r1["action"] == "fullscreen_video"
+    assert r2["action"] == "fullscreen_browser"
+    fake_pg.press.assert_any_call("f")
+    fake_pg.press.assert_any_call("f11")
+

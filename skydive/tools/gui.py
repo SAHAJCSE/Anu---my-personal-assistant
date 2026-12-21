@@ -309,19 +309,32 @@ def see_screen(ctx) -> str:
        "clicks": {"type": "integer"}}, ["x", "y"])
 def click_at(ctx, x: int, y: int, button: str = "left", clicks: int = 1) -> str:
     _ensure_dpi_aware()
-    try:
-        import pyautogui
-    except ImportError:
-        return "ERROR: pyautogui is not installed"
+    from .. import mouse_engine
 
     sx, sy = _map_coords(x, y)
     clicks = max(1, min(3, int(clicks)))
     if not ctx.gate.confirm("gui_click", f"{button}-click at ({sx}, {sy})"):
         return "DENIED by user"
-    pyautogui.FAILSAFE = True
-    pyautogui.moveTo(sx, sy, duration=0.12)
-    pyautogui.click(sx, sy, clicks=clicks, button=button)
-    return f"Clicked {button} x{clicks} at ({sx}, {sy}) on '{_active_window_title()}'"
+    res = mouse_engine.click(sx, sy, button=button, clicks=clicks)
+    if not res.get("ok"):
+        return f"ERROR: {res.get('error', 'mouse click failed')}"
+    return f"Clicked {button} x{clicks} at ({res['x']}, {res['y']}) on '{_active_window_title()}'"
+
+
+@tool("click_ui_element", "Find and physically click a visible UI element by accessible name (button, link, search box, menu item) using Windows UI Automation without needing a screenshot.",
+      {"name": {"type": "string"},
+       "action": {"type": "string", "enum": ["click", "double_click", "right_click", "hover"]},
+       "index": {"type": "integer"}}, ["name"])
+def click_ui_element(ctx, name: str, action: str = "click", index: int = 1) -> str:
+    _ensure_dpi_aware()
+    from .. import mouse_engine
+
+    if not ctx.gate.confirm("gui_click", f"{action} '{name}'"):
+        return "DENIED by user"
+    res = mouse_engine.click_ui_element(name, action=action, index=index)
+    if not res.get("ok"):
+        return f"ERROR: {res.get('error', 'element not found')}"
+    return f"Performed {action} on '{res.get('element', name)}' ({res.get('control_type', 'Control')}) at ({res['x']}, {res['y']})"
 
 
 @tool("type_text", "Type text into the currently focused input box (optionally pressing Enter).",

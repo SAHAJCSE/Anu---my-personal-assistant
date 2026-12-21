@@ -51,7 +51,8 @@ ALWAYS call `open_site(name=...)` in ONE step — it opens directly in a new Bra
   • Navigation = Back (`Alt+Left`), Forward (`Alt+Right`), Address bar (`Ctrl+L`), Find (`Ctrl+F`), Scroll top (`Ctrl+Home`), Scroll bottom (`Ctrl+End`)
   • Browser features = Bookmark (`Ctrl+D`), History (`Ctrl+H`), Downloads tab (`Ctrl+J`), Incognito (`Ctrl+Shift+N`), DevTools (`Ctrl+Shift+I`), Zoom in/out/reset (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`)
 - For clicking a visible button or element on screen: ALWAYS work on the **CURRENT active window** shown below \
-(unless asked to switch). Call `see_screen` once (read the red/yellow 200px ruler ticks along top/left edges carefully!), \
+(unless asked to switch). Prefer `click_ui_element(name, action, index)` first (uses fast Windows UI Automation with zero screenshot). \
+Only if UIA cannot find it, call `see_screen` once (read the red/yellow 200px ruler ticks along top/left edges carefully!), \
 then call `click_at(x, y)` directly on the target button. Never claim you clicked, opened, minimized, closed, or searched \
 anything unless the tool result confirms it!
 - Anything with side effects asks {name} for approval automatically when Approvals=Ask (or runs directly when \

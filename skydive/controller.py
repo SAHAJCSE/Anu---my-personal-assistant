@@ -1136,7 +1136,7 @@ class AgentController:
                 for cmd in cmds:
                     if self._cancel_ev.is_set() or (not has_followup and seq != self._turn_seq):
                         return
-                    res = self.engine.try_execute_command(cmd, req_id=rid, target=target)
+                    res = self.engine.try_execute_command(cmd, req_id=rid, target=target, cancel_ev=self._cancel_ev)
                     if res.ok:
                         any_ok = True
                     if res.message:
@@ -1164,8 +1164,12 @@ class AgentController:
                            done_ev: threading.Event | None, has_followup: bool = False) -> None:
         try:
             with tracker.measure("total.command_to_action", req_id=rid):
-                res = self.engine.try_execute(text, req_id=rid, target=target)
+                res = self.engine.try_execute(text, req_id=rid, target=target, cancel_ev=self._cancel_ev)
             if self._cancel_ev.is_set() or (not has_followup and seq != self._turn_seq) or res is None:
+                return
+            if not res.ok and res.data.get("needs_vision") and self.agent is not None:
+                self._emit("state", "understanding", f"Looking for {text}...")
+                self._run_agent(seq, text, done_ev)
                 return
             if res.kind == "language":
                 lang = str(res.data.get("language") or "hinglish").lower()

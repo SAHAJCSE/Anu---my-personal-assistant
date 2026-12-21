@@ -291,6 +291,46 @@ _RE_LANG_SWITCH = re.compile(
     r"|(hindi|english|hinglish)\s+(?:mein|me)\s+(?:baat\s+kar(?:o|e)?|bolo|reply\s+kar(?:o|e)?))",
     re.I,
 )
+_RE_MOUSE_COORDS_CLICK = re.compile(
+    r"^(?:(double|right|left)\s+click(?:\s+at)?|click(?:\s+at)?)\s+(\d{1,5})\s*[,\s]\s*(\d{1,5})$"
+    r"|^move\s+(?:cursor\s+|mouse\s+)?(?:to\s+)?(\d{1,5})\s*[,\s]\s*(\d{1,5})\s+and\s+(?:(double|right|left)\s+)?click$",
+    re.I,
+)
+_RE_MOUSE_MOVE_COORDS = re.compile(
+    r"^move\s+(?:the\s+)?(?:cursor|mouse)(?:\s+to)?\s+(\d{1,5})\s*[,\s]\s*(\d{1,5})$"
+    r"|^move\s+to\s+(\d{1,5})\s*[,\s]\s*(\d{1,5})$",
+    re.I,
+)
+_RE_MOUSE_MOVE_DIR = re.compile(
+    r"^move\s+(?:the\s+)?(?:cursor|mouse)(?:\s+to(?:\s+the)?)?\s+(here|center|middle|top\s+left|top\s+right|bottom\s+left|bottom\s+right|left|right|up|down|top|bottom)$",
+    re.I,
+)
+_RE_MOUSE_CLICK_HERE = re.compile(
+    r"^(?:(double|right|left)\s+)?click(?:\s+(?:here|where\s+my\s+cursor\s+is|this\s+folder|on\s+(?:the\s+)?desktop))?$",
+    re.I,
+)
+_RE_MOUSE_HOVER = re.compile(r"^hover(?:\s+over|\s+on)?\s+(?:the\s+)?(.+)$", re.I)
+_RE_MOUSE_UI_CLICK = re.compile(
+    r"^(?:(double|right|left)\s+)?click(?:\s+on)?\s+(?:the\s+)?(.+)$",
+    re.I,
+)
+_ORDINAL_MAP = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+
+
+def _parse_ui_target(raw_target: str) -> tuple[str, int]:
+    t = (raw_target or "").strip(" .!?")
+    t = re.sub(r"^(?:the|a|an)\s+", "", t, flags=re.I)
+    idx = 1
+    m_ord = re.match(r"^(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(.+)$", t, flags=re.I)
+    if m_ord:
+        idx = _ORDINAL_MAP.get(m_ord.group(1).lower(), 1)
+        t = m_ord.group(2).strip()
+    m_named = re.match(r"^(?:button|link|icon|menu|item|field|bar|option)\s+(?:named|called)\s+(.+)$", t, flags=re.I)
+    if m_named:
+        t = m_named.group(1).strip()
+    else:
+        t = re.sub(r"\s+(?:button|link|icon)$", "", t, flags=re.I).strip()
+    return t, idx
 _WIN_SHORTCUT_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?:open\s+)?(?:system\s+performance|performance\s+monitor|cpu\s+usage|ram\s+usage|memory\s+usage|ctrl\s*\+\s*shift\s*\+\s*esc)"), "task_manager"),
     (re.compile(r"(?:show|go\s+to)\s+desktop|minimize\s+all(?:\s+windows)?|sab\s+(?:window\s+)?minimize(?:\s+kar(?:o| do)?)?"), "show_desktop"),
@@ -394,6 +434,52 @@ class CommandParser:
         if m_lang:
             lang = next(g for g in m_lang.groups() if g is not None).lower()
             return Command(intent="set_language", mode="state", query=lang, raw=raw_text)
+
+        # -------------------------------------------------- 0a. Ultra-Fast Mouse Movement & Clicking
+        m_mc = _RE_MOUSE_COORDS_CLICK.match(norm)
+        if m_mc:
+            g = m_mc.groups()
+            if g[1] is not None:
+                btn_kind = (g[0] or "left").lower()
+                x, y = int(g[1]), int(g[2])
+            else:
+                btn_kind = (g[5] or "left").lower()
+                x, y = int(g[3]), int(g[4])
+            clicks = 2 if btn_kind == "double" else 1
+            button = "right" if btn_kind == "right" else "left"
+            return Command(intent="mouse_click", mode="action", raw=raw_text, extra={"x": x, "y": y, "button": button, "clicks": clicks})
+
+        m_mm = _RE_MOUSE_MOVE_COORDS.match(norm)
+        if m_mm:
+            g = m_mm.groups()
+            x, y = (int(g[0]), int(g[1])) if g[0] is not None else (int(g[2]), int(g[3]))
+            return Command(intent="mouse_move", mode="action", raw=raw_text, extra={"x": x, "y": y})
+
+        m_md = _RE_MOUSE_MOVE_DIR.match(norm)
+        if m_md:
+            d = "center" if m_md.group(1).lower() == "here" else m_md.group(1).lower()
+            return Command(intent="mouse_move", mode="action", query=d, raw=raw_text)
+
+        m_ch = _RE_MOUSE_CLICK_HERE.match(norm)
+        if m_ch:
+            btn_kind = (m_ch.group(1) or "left").lower()
+            clicks = 2 if btn_kind == "double" else 1
+            button = "right" if btn_kind == "right" else "left"
+            return Command(intent="mouse_click", mode="action", raw=raw_text, extra={"button": button, "clicks": clicks})
+
+        m_hv = _RE_MOUSE_HOVER.match(cleaned)
+        if m_hv:
+            tgt, idx = _parse_ui_target(m_hv.group(1))
+            if tgt:
+                return Command(intent="mouse_ui_click", mode="action", query=tgt, raw=raw_text, extra={"action": "hover", "index": idx})
+
+        m_uc = _RE_MOUSE_UI_CLICK.match(cleaned)
+        if m_uc:
+            btn_kind = (m_uc.group(1) or "left").lower()
+            tgt, idx = _parse_ui_target(m_uc.group(2))
+            if tgt:
+                act = "double_click" if btn_kind == "double" else ("right_click" if btn_kind == "right" else "click")
+                return Command(intent="mouse_ui_click", mode="action", query=tgt, raw=raw_text, extra={"action": act, "index": idx})
         for rx, sc_name in _WIN_SHORTCUT_RULES:
             if rx.fullmatch(norm):
                 return Command(intent="win_shortcut", mode="action", query=sc_name, raw=raw_text)
@@ -874,15 +960,17 @@ class CommandEngine:
         with tracker.measure("intent.route_multi", req_id=t0_req):
             return CommandParser.parse_multi(text)
 
-    def try_execute_command(self, cmd: Command, req_id: str = "", target: BrowserTarget | None = None) -> ExecutionResult:
+    def try_execute_command(self, cmd: Command, req_id: str = "", target: BrowserTarget | None = None,
+                            cancel_ev: Any = None) -> ExecutionResult:
         rid = req_id or new_request_id()
         ok, why = CommandValidator.validate(cmd)
         if not ok:
             return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
         with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
-            return self._execute(cmd, rid, target=target)
+            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev)
 
-    def try_execute(self, text: str, req_id: str = "", target: BrowserTarget | None = None) -> ExecutionResult | None:
+    def try_execute(self, text: str, req_id: str = "", target: BrowserTarget | None = None,
+                    cancel_ev: Any = None) -> ExecutionResult | None:
         rid = req_id or new_request_id()
         with tracker.measure("intent.route", req_id=rid):
             cmd = CommandParser.parse(text)
@@ -894,9 +982,9 @@ class CommandEngine:
             return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
 
         with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
-            return self._execute(cmd, rid, target=target)
+            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev)
 
-    def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None) -> ExecutionResult:
+    def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None, cancel_ev: Any = None) -> ExecutionResult:
         intent = cmd.intent
 
         if intent in ("sleep_pc", "lock_pc"):
@@ -916,6 +1004,49 @@ class CommandEngine:
                 kind="language",
                 data={"language": cmd.query},
             )
+
+        # --- Native Windows Mouse Movement & Clicking (zero LLM!)
+        if intent == "mouse_move":
+            from . import mouse_engine
+            ex = cmd.extra or {}
+            if "x" in ex and "y" in ex:
+                r = mouse_engine.move_to(ex["x"], ex["y"], cancel_ev=cancel_ev, req_id=rid)
+            else:
+                r = mouse_engine.move_direction(cmd.query, cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Mouse move failed."), kind="error", data=r)
+            return ExecutionResult(True, intent, f"Moved cursor to ({r['x']}, {r['y']}).", data=r)
+
+        if intent == "mouse_click":
+            from . import mouse_engine
+            ex = cmd.extra or {}
+            r = mouse_engine.click(
+                x=ex.get("x"),
+                y=ex.get("y"),
+                button=ex.get("button", "left"),
+                clicks=ex.get("clicks", 1),
+                cancel_ev=cancel_ev,
+                req_id=rid,
+            )
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "Click failed."), kind="error", data=r)
+            kind_lbl = "Double-clicked" if ex.get("clicks", 1) == 2 else ("Right-clicked" if ex.get("button") == "right" else "Clicked")
+            return ExecutionResult(True, intent, f"{kind_lbl} at ({r['x']}, {r['y']}).", data=r)
+
+        if intent == "mouse_ui_click":
+            from . import mouse_engine
+            ex = cmd.extra or {}
+            act = ex.get("action", "click")
+            idx = int(ex.get("index", 1))
+            r = mouse_engine.click_ui_element(cmd.query, action=act, index=idx, cancel_ev=cancel_ev, req_id=rid)
+            if not r.get("ok") and cmd.query.lower() in ("search bar", "address bar", "url bar"):
+                from .tab_control import browser_tab_shortcut
+                br = browser_tab_shortcut("address_bar", target=target, req_id=rid)
+                if br.get("ok"):
+                    return ExecutionResult(True, intent, "Focused search bar.", data=br)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", f"Could not find '{cmd.query}'."), kind="error", data=r)
+            return ExecutionResult(True, intent, f"Clicked {r.get('element', cmd.query)}.", data=r)
 
         # --- Target-locked Browser Tab Control (zero LLM, never closes wrong tab!)
         if intent == "close_tab":

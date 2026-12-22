@@ -439,3 +439,41 @@ class RoundedButton(tk.Canvas):
         if was_pressed and self._cmd:
             if event is None or (0 <= event.x <= self._btn_w and 0 <= event.y <= self._btn_h):
                 self._cmd()
+
+
+class EqBarsCanvas(tk.Canvas):
+    """Dynamic Island 4-bar animated green equalizer (BAR_DELAYS = [0, 0.18, 0.09, 0.27])."""
+
+    BAR_DELAYS = (0.0, 0.18, 0.09, 0.27)
+    KEYFRAMES = (0.4, 1.0, 0.55, 0.9, 0.4)
+
+    def __init__(self, parent, width: int = 20, height: int = 16, bg: str = "#010203", color: str = "#22c55e"):
+        super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
+        self._eq_w = width
+        self._eq_h = height
+        self._color = color
+        self._lines: list[int] = []
+        gap = width / 4.0
+        for i in range(4):
+            x = i * gap + gap / 2.0
+            lid = self.create_line(x, height - 2, x, height - 2 - height * 0.5, width=2.5, fill=color, capstyle="round")
+            self._lines.append(lid)
+
+    def step(self, playing: bool = True) -> None:
+        import time as _t
+        now = _t.monotonic()
+        gap = self._eq_w / 4.0
+        for i, delay in enumerate(self.BAR_DELAYS):
+            if not playing:
+                scale = 0.35
+            else:
+                phase = ((now - delay) % 1.1) / 1.1
+                pos = phase * (len(self.KEYFRAMES) - 1)
+                idx = int(pos)
+                frac = pos - idx
+                k0 = self.KEYFRAMES[idx]
+                k1 = self.KEYFRAMES[min(idx + 1, len(self.KEYFRAMES) - 1)]
+                scale = k0 + (k1 - k0) * frac
+            x = i * gap + gap / 2.0
+            top_y = max(2.0, (self._eq_h - 2.0) - (self._eq_h - 4.0) * scale)
+            self.coords(self._lines[i], x, self._eq_h - 2.0, x, top_y)

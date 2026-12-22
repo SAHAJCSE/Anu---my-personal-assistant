@@ -306,6 +306,14 @@ _RE_SLEEP = re.compile(
 _RE_LOCK = re.compile(
     r"(?:lock(?:\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|screen|system))?|(?:laptop|pc|screen)\s+lock(?:\s+kar(?:o| do)?)?)"
 )
+SHUTDOWN_PIN = "6767"
+_RE_SHUTDOWN_PIN = re.compile(r"(?:\b6767\b|\b67\s+67\b|\bsix\s+seven\s+six\s+seven\b)", re.I)
+_RE_SHUTDOWN = re.compile(
+    r"(?:shut\s*down|power\s*off|turn\s*off)(?:\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|system))?"
+    r"|(?:laptop|pc|computer|system)\s+(?:ko\s+)?(?:shut\s*down|band|off)\s*(?:kar(?:o| do)?)"
+    r"|pc\s+shut\s*down",
+    re.I,
+)
 _RE_WHATSAPP_CHAT = re.compile(
     r"^(?:open|show|go\s+to)\s+(?:chat\s+with\s+)?(.+?)(?:'s)?\s+(?:chat\s+)?(?:in|on)\s+whatsapp$"
     r"|^whatsapp\s+(?:pe|par|mein|me|open)\s+(.+?)(?:\s+ka)?\s*(?:chat(?:\s+khol(?:o| de)?)?|khol(?:o| de))$",
@@ -464,6 +472,10 @@ class CommandParser:
             return Command(intent="sleep_pc", raw=raw_text)
         if _RE_LOCK.fullmatch(norm):
             return Command(intent="lock_pc", raw=raw_text)
+        has_shutdown_pin = bool(_RE_SHUTDOWN_PIN.search(norm))
+        norm_no_pin = _RE_SHUTDOWN_PIN.sub("", norm).strip(" ,.!?")
+        if _RE_SHUTDOWN.fullmatch(norm_no_pin):
+            return Command(intent="shutdown_pc", mode="action", query=SHUTDOWN_PIN if has_shutdown_pin else "", raw=raw_text)
         m_lang = _RE_LANG_SWITCH.fullmatch(norm)
         if m_lang:
             lang = next(g for g in m_lang.groups() if g is not None).lower()
@@ -1083,6 +1095,14 @@ class CommandEngine:
             getattr(power, intent)()
             msg = "Going to sleep." if intent == "sleep_pc" else "Locked."
             return ExecutionResult(True, intent, msg)
+
+        if intent == "shutdown_pc":
+            if cmd.query != SHUTDOWN_PIN:
+                msg = "Say or type '6767' (or 'shut down my pc 6767') to confirm shutdown."
+                return ExecutionResult(False, intent, msg, caption=msg, kind="caption")
+            from . import power
+            power.shutdown_pc()
+            return ExecutionResult(True, intent, "Shutting down PC.")
 
         if intent == "win_shortcut":
             from . import power

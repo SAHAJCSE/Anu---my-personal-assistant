@@ -25,6 +25,15 @@ def sleep_pc() -> None:
     _tap(_S)
 
 
+def shutdown_pc() -> None:
+    """Win+X, then U, then U (Windows power menu Shut down)."""
+    _tap(_WIN, _X)
+    time.sleep(0.6)
+    _tap(_U)
+    time.sleep(0.3)
+    _tap(_U)
+
+
 def lock_pc() -> None:
     ctypes.windll.user32.LockWorkStation()
 

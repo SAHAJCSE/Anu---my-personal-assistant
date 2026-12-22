@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
@@ -26,7 +28,7 @@ import re
 
 def save_env_value(key: str, value: str, path: Path | None = None) -> None:
     """Safely insert or update a single KEY=VALUE line in .env atomically and update os.environ."""
-    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key or ""):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key or ""):
         raise ValueError(f"Invalid env key name: {key!r}")
     env_file = path or ENV_PATH
     clean_val = value.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
@@ -53,6 +55,27 @@ def save_env_value(key: str, value: str, path: Path | None = None) -> None:
                 pass
         raise
     os.environ[key] = clean_val
+
+
+def save_env_text(content: str, path: Path | None = None) -> Path:
+    """Atomically write full .env content to disk and reload os.environ."""
+    env_file = path or ENV_PATH
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    if normalized and not normalized.endswith("\n"):
+        normalized += "\n"
+    tmp = env_file.with_suffix(env_file.suffix + ".tmp")
+    try:
+        tmp.write_text(normalized, encoding="utf-8")
+        tmp.replace(env_file)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    load_dotenv(env_file, override=True)
+    return env_file
 
 
 @dataclass

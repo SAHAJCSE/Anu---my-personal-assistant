@@ -9,9 +9,23 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-# Fast path: launch the floating top bar immediately without paying heavy CLI imports first.
+# Fast path: launch the floating top bar or animated setup wizard without paying heavy CLI imports first.
+if "--setup" in sys.argv:
+    from skydive.setup_wizard import run_setup_wizard
+    raise SystemExit(run_setup_wizard())
+
 if "--topbar" in sys.argv:
+    from skydive.topbar import run_topbar
+    raise SystemExit(run_topbar())
+
+if getattr(sys, "frozen", False) and len(sys.argv) == 1:
+    from skydive.config import ENV_PATH
+    exe_stem = Path(sys.executable).stem.lower()
+    if "setup" in exe_stem or not ENV_PATH.exists():
+        from skydive.setup_wizard import run_setup_wizard
+        raise SystemExit(run_setup_wizard(launch_after=True))
     from skydive.topbar import run_topbar
     raise SystemExit(run_topbar())
 

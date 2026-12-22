@@ -22,6 +22,7 @@ from .controller import (
 from .providers import FREE_PROVIDERS
 from .tools.desktop import open_url_in_browser
 from .ui_widgets import (
+    EqBarsCanvas,
     OrbCanvas,
     RoundedButton,
     SpinnerCanvas,
@@ -58,6 +59,48 @@ MUTED = "#cbd5e1"
 GREEN = "#22c55e"
 RED = "#ef4444"
 PLACEHOLDER = "Ask Anu anything..."
+
+UI_STYLES = {
+    "liquid_glass": {
+        "label": "Liquid Glass",
+        "pill_fill": CHROMA,
+        "backdrop_tint": "#0b1220",
+        "backdrop_alpha": 0x2E,
+        "rim_outer": "#64748b",
+        "rim_inner": "#334155",
+        "cap_bg": "#101726",
+        "cap_alpha": 0.78,
+        "fg": "#ffffff",
+        "sub": "#e2e8f0",
+        "wave": "#ffffff",
+    },
+    "mac_island": {
+        "label": "Mac Island Dark",
+        "pill_fill": "#0a0c10",
+        "backdrop_tint": "#0a0c10",
+        "backdrop_alpha": 0xD0,
+        "rim_outer": "",
+        "rim_inner": "",
+        "cap_bg": "#0c0f15",
+        "cap_alpha": 0.94,
+        "fg": "#f8fafc",
+        "sub": "#94a3b8",
+        "wave": "#cbd5e1",
+    },
+    "white_minimal": {
+        "label": "White Minimal",
+        "pill_fill": "#ffffff",
+        "backdrop_tint": "#ffffff",
+        "backdrop_alpha": 0xD8,
+        "rim_outer": "",
+        "rim_inner": "",
+        "cap_bg": "#ffffff",
+        "cap_alpha": 0.96,
+        "fg": "#0f172a",
+        "sub": "#475569",
+        "wave": "#1e293b",
+    },
+}
 
 ISLAND_SIZES = {
     "idle": (456, 62),
@@ -129,6 +172,7 @@ class AnuFloatingUI:
 
         self.pill_w, self.pill_h = ISLAND_SIZES["idle"]
         self._morph_timer: str | None = None
+        self._pill_fill = PILL_BG
         sw = self.root.winfo_screenwidth()
         x = max(8, (sw - self.pill_w) // 2)
         self.root.geometry(f"{self.pill_w}x{self.pill_h}+{x}+10")
@@ -140,7 +184,7 @@ class AnuFloatingUI:
         # Paint immediately before background controller warmup
         self.root.update()
         apply_smooth_window(self.root, "")
-        apply_frosted_backdrop(self.root, "#0b1220", alpha=0x74)
+        apply_frosted_backdrop(self.root, "#0b1220", alpha=0x2E)
         self._render_state("idle")
         self.ctrl.start()
 
@@ -170,11 +214,23 @@ class AnuFloatingUI:
 
         self._div_line_id = self.pill_canvas.create_line(68, 13, 68, self.pill_h - 13, fill=PILL_LINE, width=1)
 
-        # Logo double-click -> open Settings; single-drag -> move pill
+        # Logo double-click or right-click on Anu -> open Settings; single-drag -> move pill
         for w in (self.logo_cv, self.status_dot_cv, self.pill_canvas):
             w.bind("<ButtonPress-1>", self._start_drag)
             w.bind("<B1-Motion>", self._on_drag)
         self.logo_cv.bind("<Double-Button-1>", lambda _e: self.toggle_settings())
+        self.logo_cv.bind("<Enter>", lambda _e: draw_anu_logo(self.logo_cv, 15, 15, s=10.5, fg=self.accent))
+        self.logo_cv.bind("<Leave>", lambda _e: draw_anu_logo(self.logo_cv, 15, 15, s=10.5, fg=TEXT))
+
+        def _on_right_click(e) -> None:
+            if e.widget is getattr(self, "entry", None):
+                return
+            if self._settings_win and self._settings_win.winfo_exists():
+                if str(e.widget).startswith(str(self._settings_win)):
+                    return
+            self.toggle_settings()
+
+        self.root.bind("<Button-3>", _on_right_click)
 
         # Dynamic state container inside the pill (right of divider)
         body_w = self.pill_w - 88
@@ -190,8 +246,14 @@ class AnuFloatingUI:
     def _draw_pill_bg(self) -> None:
         self.pill_canvas.delete("pill_bg")
         r = max(18, (self.pill_h - 2) // 2)
+        st = UI_STYLES.get(self.ctrl.ui_style, UI_STYLES["liquid_glass"])
+        rim_out = st.get("rim_outer", "")
+        rim_in = st.get("rim_inner", "")
         draw_round_rect(self.pill_canvas, 1, 1, self.pill_w - 1, self.pill_h - 1, r=r,
-                        fill=PILL_BG, outline="", width=0, tags="pill_bg")
+                        fill=self._pill_fill, outline=rim_out, width=1 if rim_out else 0, tags="pill_bg")
+        if rim_in:
+            draw_round_rect(self.pill_canvas, 2, 2, self.pill_w - 2, self.pill_h - 2, r=max(16, r - 1),
+                            fill="", outline=rim_in, width=1, tags="pill_bg")
         self.pill_canvas.tag_lower("pill_bg")
 
     def _morph_pill(self, target_w: int, target_h: int) -> None:
@@ -280,6 +342,7 @@ class AnuFloatingUI:
         self.mic_wave.pack(side="left", padx=(0, 10))
 
         self._esc_pill(f_listen, self._on_escape).pack(side="right", padx=(0, 4))
+        self._stop_btn(f_listen, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 3. UNDERSTANDING: subtle orb animation + label + Esc
         f_think = tk.Frame(self.body, bg=PILL_BG)
@@ -290,6 +353,7 @@ class AnuFloatingUI:
 
         tk.Label(f_think, text="Understanding...", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 10)).pack(side="left")
         self._esc_pill(f_think, self._on_escape).pack(side="right", padx=(0, 4))
+        self._stop_btn(f_think, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 4. WORKING: spinning circular indicator + action title/detail + Esc
         f_work = tk.Frame(self.body, bg=PILL_BG)
@@ -305,6 +369,7 @@ class AnuFloatingUI:
         self.work_sub.pack(fill="x")
 
         self._esc_pill(f_work, self._on_escape).pack(side="right", padx=(0, 4))
+        self._stop_btn(f_work, self._on_escape).pack(side="right", padx=(0, 4))
 
         # ---- 5. COMPLETED: green check + Done! + concise summary + close
         f_done = tk.Frame(self.body, bg=PILL_BG)
@@ -347,18 +412,25 @@ class AnuFloatingUI:
         )
         retry_btn.pack(side="right", padx=2)
 
-        # ---- 7. MUSIC: note icon + track/artist + prev/play/next + mute + collapse
+        # ---- 7. MUSIC: circular badge + track/artist + animated EqBars + controls
         f_music = tk.Frame(self.body, bg=PILL_BG)
         self.state_frames["music"] = f_music
 
-        tk.Label(f_music, text="♪", fg=TEXT, bg=PILL_BG, font=("Segoe UI", 16)).pack(side="left", padx=(6, 8))
-        mcol = tk.Frame(f_music, bg=PILL_BG, width=136)
-        mcol.pack(side="left", fill="y", pady=5)
+        mbadge = tk.Canvas(f_music, width=30, height=30, bg=PILL_BG, highlightthickness=0)
+        mbadge.create_oval(1, 1, 29, 29, fill=PILL_INNER, outline="")
+        mbadge.create_text(15, 15, text="♪", fill=TEXT, font=("Segoe UI Semibold", 12))
+        mbadge.pack(side="left", padx=(4, 8))
+
+        mcol = tk.Frame(f_music, bg=PILL_BG, width=120)
+        mcol.pack(side="left", fill="y", pady=8)
         mcol.pack_propagate(False)
-        self.music_title = tk.Label(mcol, text="Lo-Fi Vibes", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 9), anchor="w")
+        self.music_title = tk.Label(mcol, text="Midnight City", fg=TEXT, bg=PILL_BG, font=("Segoe UI Semibold", 9), anchor="w")
         self.music_title.pack(fill="x")
-        self.music_sub = tk.Label(mcol, text="Playing", fg=SUB, bg=PILL_BG, font=("Segoe UI", 7), anchor="w")
+        self.music_sub = tk.Label(mcol, text="M83", fg=SUB, bg=PILL_BG, font=("Segoe UI", 7), anchor="w")
         self.music_sub.pack(fill="x")
+
+        self.music_eq = EqBarsCanvas(f_music, width=20, height=16, bg=PILL_BG, color=GREEN)
+        self.music_eq.pack(side="left", padx=(2, 6))
 
         self._music_btn(f_music, "⏮", lambda: self.ctrl.media_action("previous")).pack(side="left", padx=2)
         self.play_btn = tk.Button(
@@ -396,6 +468,15 @@ class AnuFloatingUI:
         cv.bind("<Button-1>", lambda _e: cmd())
         return cv
 
+    def _stop_btn(self, parent, cmd) -> tk.Canvas:
+        cv = tk.Canvas(parent, width=28, height=28, bg=PILL_BG, highlightthickness=0, cursor="hand2")
+        bg_id = cv.create_oval(2, 2, 26, 26, fill="#fee2e2", outline="")
+        cv.create_rectangle(10, 10, 18, 18, fill=RED, outline="")
+        cv.bind("<Enter>", lambda _e: cv.itemconfigure(bg_id, fill="#fecaca"))
+        cv.bind("<Leave>", lambda _e: cv.itemconfigure(bg_id, fill="#fee2e2"))
+        cv.bind("<Button-1>", lambda _e: cmd())
+        return cv
+
     def _icon_close(self, parent, cmd) -> tk.Button:
         return tk.Button(
             parent, text="✕", command=cmd, bg=PILL_BG, fg=SUB,
@@ -423,24 +504,24 @@ class AnuFloatingUI:
         apply_smooth_window(self.cap_win, "")
         apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=0x88)
 
-        self.cap_card = tk.Frame(self.cap_win, bg=CAPTION_BG, padx=14, pady=9)
+        self.cap_card = tk.Frame(self.cap_win, bg=CAPTION_BG, padx=18, pady=12)
         self.cap_card.pack(fill="both", expand=True)
         self.cap_dot_cv = tk.Canvas(self.cap_card, width=10, height=10, bg=CAPTION_BG, highlightthickness=0)
         self.cap_dot_id = self.cap_dot_cv.create_oval(1, 1, 9, 9, fill=self.accent, outline="")
-        self.cap_dot_cv.pack(side="left", padx=(0, 8), anchor="n", pady=5)
+        self.cap_dot_cv.pack(side="left", padx=(0, 10), anchor="n", pady=7)
 
         self.cap_text = tk.Text(
             self.cap_card, bg=CAPTION_BG, fg=TEXT, relief="flat", wrap="word",
-            font=("Segoe UI", 10), highlightthickness=0, bd=0, padx=2, pady=0,
-            cursor="hand2", state="disabled", width=36, height=1, spacing2=3,
+            font=("Segoe UI", 10), highlightthickness=0, bd=0, padx=4, pady=2,
+            cursor="hand2", state="disabled", width=36, height=1, spacing1=2, spacing2=5, spacing3=3,
         )
         self.cap_text.pack(side="left", fill="both", expand=True)
         self.cap_mute_btn = RoundedButton(
             self.cap_card, text="Mute", command=self.ctrl.toggle_mute,
             bg=SET_CARD, hover_bg=SET_ACTIVE, active_bg="#cbd5e1", fg=SUB,
-            border=SET_CARD, parent_bg=CAPTION_BG, radius=10, padx=6, pady=1, width=52, height=22
+            border=SET_CARD, parent_bg=CAPTION_BG, radius=11, padx=8, pady=2, width=56, height=24
         )
-        self.cap_mute_btn.pack(side="right", padx=(8, 0), anchor="n", pady=1)
+        self.cap_mute_btn.pack(side="right", padx=(12, 0), anchor="n", pady=2)
         self.cap_text.tag_config("unread", foreground="#cbd5e1", font=("Segoe UI", 10))
         self.cap_text.tag_config("read", foreground="#ffffff", font=("Segoe UI", 10))
         self.cap_text.tag_config("partial", foreground="#7dd3fc", font=("Segoe UI", 10, "italic"))
@@ -602,20 +683,21 @@ class AnuFloatingUI:
 
         full_display = "".join(seg for seg, _ in display_lines)
 
-        # Auto-grow width (chars) and height (wrapped lines) dynamically with content length
+        # Auto-grow width (chars) and height (wrapped lines) dynamically as chat context grows
         max_line_len = max((len(ln) for ln in full_display.splitlines()), default=len(full_display))
-        chars_w = max(20, min(64, max_line_len + 2))
+        chars_w = max(24, min(72, max_line_len + 4))
         import math as _m
-        est_lines = max(1, min(10, sum(max(1, _m.ceil(len(line) / max(1, chars_w - 3))) for line in full_display.splitlines())))
+        est_lines = max(1, min(16, sum(max(1, _m.ceil(len(line) / max(1, chars_w - 4))) for line in full_display.splitlines())))
 
         self.cap_text.configure(state="normal", width=chars_w, height=est_lines)
         self.cap_text.delete("1.0", "end")
         for seg, seg_tag in display_lines:
             self.cap_text.insert("end", seg, seg_tag)
+        self.cap_text.see("end")
         self.cap_text.configure(state="disabled")
 
-        w = max(190, min(580, chars_w * 8 + (46 if dot_color else 30)))
-        h = max(36, min(280, est_lines * 23 + 18))
+        w = max(240, min(660, chars_w * 8 + (120 if dot_color else 102)))
+        h = max(48, min(420, est_lines * 25 + 32))
         self._position_caption(w, h)
         if not self.cap_win.winfo_viewable():
             self.cap_win.deiconify()
@@ -722,6 +804,8 @@ class AnuFloatingUI:
             else:
                 self.cap_win.withdraw()
         elif state == "music":
+            if hasattr(self, "music_eq"):
+                self.music_eq.step(playing=self.ctrl.music_playing)
             self._show_music_wave()
 
         if self._anim_timer is None and (
@@ -764,6 +848,8 @@ class AnuFloatingUI:
             self.spinner.step()
             delay = 45
         elif self.state == "music" and self.ctrl.music_playing:
+            if hasattr(self, "music_eq"):
+                self.music_eq.step(playing=True)
             self.music_wave.step(mode="music")
             delay = 45
         else:
@@ -782,14 +868,39 @@ class AnuFloatingUI:
             self._settings_win.destroy()
             self._settings_win = None
         self._dismiss_caption()
-        self.ctrl.cancel()
+        self.ctrl.end_voice_conversation()
+
+    def _on_enter_end_convo(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is self.entry and self.state == "idle":
+            return
+        try:
+            if self.root.focus_get() is self.entry and self.state == "idle":
+                return
+        except Exception:
+            pass
+        speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
+        if not (
+            self.ctrl.listening_once
+            or self.ctrl.hands_free
+            or speaking
+            or self.state in ("listening", "understanding", "working")
+        ):
+            return
+        import time as _t
+        now = _t.monotonic()
+        if now - self._last_esc_ts < 0.18:
+            return
+        self._last_esc_ts = now
+        self._dismiss_caption()
+        self.ctrl.end_voice_conversation()
 
     def _bind_hotkeys(self) -> None:
         self.root.bind_all("<Escape>", lambda _e: self._on_escape())
+        self.root.bind_all("<Return>", self._on_enter_end_convo)
+        self.root.bind_all("<KP_Enter>", self._on_enter_end_convo)
         self.root.bind_all("<Control-comma>", lambda _e: self.toggle_settings())
         self.root.bind("<Control-m>", lambda _e: self.ctrl.listen_once())
         self.root.bind("<Control-M>", lambda _e: self.ctrl.open_music_mode())
-        self.root.bind("<Control-space>", lambda _e: self.ctrl.toggle_hands_free())
         self.root.after(150, self._start_global_esc_hook)
 
     def _start_global_esc_hook(self) -> None:
@@ -799,6 +910,7 @@ class AnuFloatingUI:
 
             pressed: set[str] = set()
             last_mute_ts = 0.0
+            last_hf_ts = 0.0
 
             def _norm_key(key) -> str:
                 if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
@@ -817,7 +929,7 @@ class AnuFloatingUI:
                 return ""
 
             def _on_press(key):
-                nonlocal last_mute_ts
+                nonlocal last_mute_ts, last_hf_ts
                 if self.ctrl._closing:
                     return
                 nk = _norm_key(key)
@@ -829,6 +941,22 @@ class AnuFloatingUI:
                         last_mute_ts = now
                         self.ctrl.events.put(("toggle_mute",))
                     return
+                if nk == "space" and "ctrl" in pressed and "m" not in pressed:
+                    now = _t.monotonic()
+                    if now - last_hf_ts >= 0.35:
+                        last_hf_ts = now
+                        self.ctrl.events.put(("toggle_hands_free",))
+                    return
+                if key == keyboard.Key.enter:
+                    speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
+                    if (
+                        self.ctrl.listening_once
+                        or self.ctrl.hands_free
+                        or speaking
+                        or self.state in ("listening", "understanding", "working")
+                    ):
+                        self.ctrl.events.put(("global_enter",))
+                    return
                 if key != keyboard.Key.esc:
                     return
                 speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
@@ -836,6 +964,7 @@ class AnuFloatingUI:
                 cap_open = bool(self.cap_win.winfo_viewable())
                 if (
                     self.ctrl.listening_once
+                    or self.ctrl.hands_free
                     or self.ctrl.busy
                     or speaking
                     or settings_open
@@ -874,21 +1003,32 @@ class AnuFloatingUI:
 
     def _apply_appearance(self) -> None:
         t = THEMES.get(self.ctrl.accent_theme, THEMES["blue"])
+        st = UI_STYLES.get(self.ctrl.ui_style, UI_STYLES["liquid_glass"])
         self.accent = t["accent"]
         self.glow = t["glow"]
+        self._pill_fill = st["pill_fill"]
         self.root.attributes("-topmost", self.ctrl.always_on_top)
         self.cap_win.attributes("-topmost", self.ctrl.always_on_top)
-        # Also refresh native frosted backdrop alpha when user adjusts opacity slider
-        frosted_alpha = max(0x5A, min(0xB8, int(round(self.ctrl.opacity * 124))))
-        apply_frosted_backdrop(self.root, "#0b1220", alpha=frosted_alpha)
-        apply_frosted_backdrop(self.cap_win, CAPTION_BG, alpha=min(0xCC, frosted_alpha + 0x18))
+        frosted_alpha = max(0x24, min(0xE0, int(round(self.ctrl.opacity * st["backdrop_alpha"]))))
+        apply_frosted_backdrop(self.root, st["backdrop_tint"], alpha=frosted_alpha)
+        apply_frosted_backdrop(self.cap_win, st["cap_bg"], alpha=min(0xE8, frosted_alpha + 0x18))
+        try:
+            self.cap_win.attributes("-alpha", st["cap_alpha"])
+            for w in (self.cap_win, self.cap_card, self.cap_dot_cv, self.cap_text):
+                w.configure(bg=st["cap_bg"])
+            self.cap_text.tag_config("read", foreground=st["fg"], font=("Segoe UI", 10))
+            self.cap_text.tag_config("unread", foreground=st["sub"], font=("Segoe UI", 10))
+        except Exception:
+            pass
         if self._settings_win and self._settings_win.winfo_exists():
             apply_frosted_backdrop(self._settings_win, SET_BG, alpha=min(0xE0, frosted_alpha + 0x28))
         self._draw_pill_bg()
         self.spinner._arc = self.accent
         self.think_orb._c1 = self.accent
         self.mic_wave._accent = self.accent
+        self.mic_wave._color = st["wave"]
         self.music_wave._accent = self.accent
+        self.music_wave._color = st["wave"]
         self.entry.configure(insertbackground=self.accent)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
@@ -1008,6 +1148,7 @@ class AnuFloatingUI:
         tabs = [
             ("general", "⚙  General"),
             ("apis", "🔑  APIs & Models"),
+            ("env", "📄  .env"),
             ("voice", "🎙  Voice & Audio"),
             ("appearance", "🎨  Appearance"),
             ("hotkeys", "⌨  Hotkeys"),
@@ -1025,6 +1166,7 @@ class AnuFloatingUI:
 
         self._build_settings_general()
         self._build_settings_apis()
+        self._build_settings_env()
         self._build_settings_voice()
         self._build_settings_appearance()
         self._build_settings_hotkeys()
@@ -1215,6 +1357,108 @@ class AnuFloatingUI:
         import threading as _th
         _th.Thread(target=_bg, daemon=True, name="anu-api-switch").start()
 
+    def _build_settings_env(self) -> None:
+        from .config import ENV_PATH
+
+        p = tk.Frame(self._s_content, bg=SET_BG)
+        self._s_pages["env"] = p
+
+        hdr = tk.Frame(p, bg=SET_BG)
+        hdr.pack(fill="x", pady=(2, 2))
+        tk.Label(hdr, text="Environment (.env)", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 10)).pack(side="left")
+        RoundedButton(
+            hdr, text="Save .env", command=self._on_save_env_file,
+            bg=self.accent, hover_bg="#2563eb", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=SET_BG, radius=12, padx=14, pady=3, width=96, height=28
+        ).pack(side="right")
+        RoundedButton(
+            hdr, text="Reload", command=self._load_env_editor,
+            bg=SET_ACTIVE, hover_bg="#c4daf7", active_bg="#b3cff5", fg=TEXT,
+            border=PILL_LINE, parent_bg=SET_BG, radius=12, padx=10, pady=3, width=72, height=28
+        ).pack(side="right", padx=(0, 6))
+
+        tk.Label(p, text=f"File: {ENV_PATH}", fg=MUTED, bg=SET_BG, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 4))
+        self._env_status_lbl = tk.Label(p, text="", fg=GREEN, bg=SET_BG, font=("Segoe UI Semibold", 8), anchor="w")
+        self._env_status_lbl.pack(fill="x", pady=(0, 6))
+
+        add_card = tk.Frame(p, bg=SET_CARD, padx=10, pady=8, highlightbackground=PILL_LINE, highlightthickness=1)
+        add_card.pack(fill="x", pady=(0, 8))
+        tk.Label(add_card, text="Add or Update Key", fg=TEXT, bg=SET_CARD, font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(0, 4))
+
+        row = tk.Frame(add_card, bg=SET_CARD)
+        row.pack(fill="x")
+        self._env_key_var = tk.StringVar(value="")
+        self._env_val_var = tk.StringVar(value="")
+        tk.Label(row, text="Key", fg=SUB, bg=SET_CARD, font=("Segoe UI", 8)).pack(side="left", padx=(0, 4))
+        k_ent = tk.Entry(row, textvariable=self._env_key_var, width=20, bg=PILL_BG, fg=TEXT, relief="flat",
+                         font=("Consolas", 9), highlightbackground=PILL_LINE, highlightthickness=1)
+        k_ent.pack(side="left", ipady=3, padx=(0, 8))
+        tk.Label(row, text="Value", fg=SUB, bg=SET_CARD, font=("Segoe UI", 8)).pack(side="left", padx=(0, 4))
+        v_ent = tk.Entry(row, textvariable=self._env_val_var, bg=PILL_BG, fg=TEXT, relief="flat",
+                         font=("Consolas", 9), highlightbackground=PILL_LINE, highlightthickness=1)
+        v_ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 8))
+        RoundedButton(
+            row, text="Add & Save", command=self._on_add_env_key,
+            bg=self.accent, hover_bg="#2563eb", active_bg="#1e40af", fg="#ffffff",
+            border=self.accent, parent_bg=SET_CARD, radius=10, padx=10, pady=2, width=88, height=26
+        ).pack(side="right")
+
+        ed_wrap = tk.Frame(p, bg=PILL_BG, highlightbackground=PILL_LINE, highlightthickness=1)
+        ed_wrap.pack(fill="both", expand=True, pady=(0, 6))
+        yscroll = ttk.Scrollbar(ed_wrap, orient="vertical")
+        yscroll.pack(side="right", fill="y")
+        self._env_text = tk.Text(
+            ed_wrap, bg=PILL_BG, fg=TEXT, insertbackground=self.accent, relief="flat",
+            font=("Consolas", 9), wrap="none", height=16, bd=0, padx=8, pady=6,
+            yscrollcommand=yscroll.set
+        )
+        self._env_text.pack(side="left", fill="both", expand=True)
+        yscroll.configure(command=self._env_text.yview)
+        self._load_env_editor()
+
+    def _load_env_editor(self) -> None:
+        from .config import ENV_PATH
+        content = ENV_PATH.read_text(encoding="utf-8") if ENV_PATH.exists() else ""
+        self._env_text.delete("1.0", "end")
+        self._env_text.insert("1.0", content)
+        if hasattr(self, "_env_status_lbl"):
+            self._env_status_lbl.configure(text=f"Loaded {ENV_PATH.name}", fg=SUB)
+
+    def _on_add_env_key(self) -> None:
+        import re as _re
+        key = self._env_key_var.get().strip()
+        if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            self._env_status_lbl.configure(text="Invalid key name (use letters, digits, _).", fg=RED)
+            return
+        val = self._env_val_var.get().replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+        lines = self._env_text.get("1.0", "end-1c").splitlines()
+        updated = False
+        new_lines: list[str] = []
+        for line in lines:
+            if line.strip().startswith(f"{key}="):
+                new_lines.append(f"{key}={val}")
+                updated = True
+            else:
+                new_lines.append(line)
+        if not updated:
+            new_lines.append(f"{key}={val}")
+        self._env_text.delete("1.0", "end")
+        self._env_text.insert("1.0", "\n".join(new_lines) + "\n")
+        self._env_key_var.set("")
+        self._env_val_var.set("")
+        self._on_save_env_file()
+
+    def _on_save_env_file(self) -> None:
+        from .config import ENV_PATH, Settings, save_env_text
+        raw = self._env_text.get("1.0", "end-1c")
+        try:
+            save_env_text(raw, ENV_PATH)
+            self.ctrl.settings = Settings()
+            line_count = len([ln for ln in raw.splitlines() if ln.strip()])
+            self._env_status_lbl.configure(text=f"Saved {ENV_PATH.name} ({line_count} active lines)", fg=GREEN)
+        except Exception as e:
+            self._env_status_lbl.configure(text=f"Save failed: {str(e)[:80]}", fg=RED)
+
     def _build_settings_voice(self) -> None:
         p = tk.Frame(self._s_content, bg=SET_BG)
         self._s_pages["voice"] = p
@@ -1327,6 +1571,17 @@ class AnuFloatingUI:
         p = tk.Frame(self._s_content, bg=SET_BG)
         self._s_pages["appearance"] = p
 
+        tk.Label(p, text="UI Style", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 4))
+        srow = tk.Frame(p, bg=SET_BG)
+        srow.pack(fill="x", pady=(0, 8))
+        for skey, smeta in UI_STYLES.items():
+            tk.Button(
+                srow, text=smeta["label"], command=lambda k=skey: self.ctrl.set_pref("ui_style", k),
+                bg=self.accent if self.ctrl.ui_style == skey else SET_CARD,
+                fg="#ffffff" if self.ctrl.ui_style == skey else TEXT,
+                relief="flat", font=("Segoe UI Semibold", 8), padx=10, pady=5, cursor="hand2"
+            ).pack(side="left", padx=(0, 6))
+
         tk.Label(p, text="Glass Opacity", fg=SUB, bg=SET_BG, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 2))
         op = tk.Scale(
             p, from_=0.78, to=1.0, resolution=0.02, orient="horizontal",
@@ -1414,10 +1669,21 @@ class AnuFloatingUI:
         mcb.pack(fill="x", pady=(0, 10))
         mcb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.set_pref("gemini_model", self._model_var.get()))
 
+        tk.Button(p, text="Setup & Animated Tour", command=self._open_setup_wizard,
+                  bg=SET_ACTIVE, fg=self.accent, relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w", pady=(0, 8))
         tk.Button(p, text="Open Music Bar", command=lambda: (self.toggle_settings(), self.ctrl.open_music_mode()),
                   bg=SET_CARD, fg=TEXT, relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w", pady=(0, 8))
         tk.Button(p, text="Quit Anu", command=self.close,
                   bg="#fee2e2", fg="#dc2626", relief="flat", font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2").pack(anchor="w")
+
+    def _open_setup_wizard(self) -> None:
+        self.toggle_settings()
+        import subprocess
+        if getattr(sys, "frozen", False):
+            subprocess.Popen([sys.executable, "--setup"])
+        else:
+            from .config import ROOT
+            subprocess.Popen([sys.executable, str(ROOT / "main.py"), "--setup"])
 
     def _on_mic_select(self, _e=None) -> None:
         chosen = self._mic_var.get()
@@ -1524,6 +1790,10 @@ class AnuFloatingUI:
                 self._render_state("music")
             elif kind == "global_escape":
                 self._on_escape()
+            elif kind == "global_enter":
+                self._on_enter_end_convo()
+            elif kind == "toggle_hands_free":
+                self.ctrl.toggle_hands_free()
             elif kind == "toggle_mute":
                 self.ctrl.toggle_mute()
             elif kind == "mute_state":

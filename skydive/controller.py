@@ -219,6 +219,14 @@ def send_media_key(action: str) -> None:
         user32.keybd_event(vk, 0, 2, 0)
 
 
+_SILENT_ACTION_INTENTS = frozenset({
+    "open_app", "open_url", "open_site", "open_folder", "whatsapp_chat",
+    "close_tab", "tab_shortcut", "win_shortcut", "volume", "brightness",
+    "wifi", "bluetooth", "dnd", "mouse_move", "mouse_click", "mouse_scroll",
+    "sleep_pc", "lock_pc", "shutdown_pc", "camera_photo", "youtube_subscribe",
+})
+
+
 class AgentController:
     """Owns all background execution and emits UI events onto `events` queue."""
 
@@ -236,6 +244,7 @@ class AgentController:
         self._listener_lock = threading.Lock()
 
         self.busy = False
+        self._pending_shutdown = False
         self.hands_free = False
         self.listening_once = False
         self.mic_muted = False
@@ -265,6 +274,7 @@ class AgentController:
         self.always_on_top = True
         self.position = "top"
         self.accent_theme = "blue"
+        self.ui_style = "liquid_glass"
         self.active_provider = "gemini"
         self.auto_fallback = True
         self.autostart = False
@@ -364,6 +374,8 @@ class AgentController:
             self.settings.provider = saved_prov
             self.position = mem.get_meta("position") or "top"
             self.accent_theme = mem.get_meta("accent_theme") or "blue"
+            saved_style = (mem.get_meta("ui_style") or "liquid_glass").lower()
+            self.ui_style = saved_style if saved_style in ("liquid_glass", "mac_island", "white_minimal") else "liquid_glass"
             op = mem.get_meta("opacity")
             if op:
                 try:
@@ -833,7 +845,15 @@ class AgentController:
             if not self.hands_free or self._hf_stop.is_set() or self._closing:
                 break
             if audio is None:
-                continue  # stay in LISTENING cleanly without resetting or turning off
+                # Auto-end live voice when no sound is heard
+                self.hands_free = False
+                if self.mem:
+                    self.mem.set_meta("hands_free", "0")
+                self._emit("prefs")
+                self._emit("state", "idle", "")
+                if self.wake_word_enabled and not self._closing and self.mic_status == "granted":
+                    self._start_wake_listener()
+                break
 
             shown_listening = False
             wav_bytes = audio_to_wav_bytes(audio)
@@ -1048,6 +1068,18 @@ class AgentController:
             if done_ev:
                 done_ev.set()
             return
+        if self._pending_shutdown:
+            from .command_router import _RE_SHUTDOWN_PIN
+            self._pending_shutdown = False
+            if _RE_SHUTDOWN_PIN.search(text):
+                text = "shut down my pc 6767"
+            elif text.strip().lower() in ("no", "cancel", "stop", "nahi", "mat karo", "abort"):
+                msg = "Shutdown cancelled."
+                self._emit("completed", msg)
+                self.speak(msg)
+                if done_ev:
+                    done_ev.set()
+                return
         self.last_prompt = text
         rid = new_request_id()
 
@@ -1061,6 +1093,14 @@ class AgentController:
 
             if len(cmds) == 1:
                 cmd = cmds[0]
+                if cmd.intent == "shutdown_pc" and cmd.query != "6767":
+                    self._pending_shutdown = True
+                    msg = "Confirm shutdown: say or type 6767."
+                    self._emit("caption", msg)
+                    self.speak(msg)
+                    if done_ev:
+                        done_ev.set()
+                    return
                 if cmd.intent in ("spotify_play", "spotify_open"):
                     if done_ev and not followup:
                         done_ev.set()
@@ -1181,7 +1221,8 @@ class AgentController:
             summary = " ".join(messages) if messages else "Done."
             if any_ok:
                 self._emit("completed", summary)
-                self.speak(summary)
+                if not all(c.intent in _SILENT_ACTION_INTENTS for c in cmds):
+                    self.speak(summary)
             else:
                 self._emit("error", summary)
                 self.speak(summary)
@@ -1251,7 +1292,8 @@ class AgentController:
                 return
             if res.ok:
                 self._emit("completed", res.message)
-                self.speak(res.message)
+                if res.intent not in _SILENT_ACTION_INTENTS:
+                    self.speak(res.message)
             else:
                 self._emit("error", res.message)
                 self.speak(res.message)
@@ -1334,6 +1376,7 @@ class AgentController:
 
     def cancel(self) -> None:
         self._cancel_ev.set()
+        self._pending_shutdown = False
         self.listening_once = False
         with self._partial_lock:
             self._partial_gen += 1
@@ -1350,6 +1393,16 @@ class AgentController:
         self._emit("state", "idle", "")
         if self.wake_word_enabled and not self.hands_free and not self._closing and self.mic_status == "granted":
             self._start_wake_listener()
+
+    def end_voice_conversation(self) -> None:
+        """Immediately end an active live voice conversation (single-turn or hands-free)."""
+        if self.hands_free:
+            self.hands_free = False
+            if self.mem:
+                self.mem.set_meta("hands_free", "0")
+            self._emit("prefs")
+        self._hf_stop.set()
+        self.cancel()
 
     def _run_agent(self, seq: int, text: str, done_ev: threading.Event | None) -> None:
         from .voice import BargeIn, SentenceChunker
@@ -1554,6 +1607,11 @@ class AgentController:
             self.accent_theme = str(value)
             if self.mem:
                 self.mem.set_meta("accent_theme", self.accent_theme)
+        elif key == "ui_style":
+            st = str(value).lower().strip()
+            self.ui_style = st if st in ("liquid_glass", "mac_island", "white_minimal") else "liquid_glass"
+            if self.mem:
+                self.mem.set_meta("ui_style", self.ui_style)
         elif key == "autostart":
             from .startup import set_autostart
             self.autostart = set_autostart(bool(value))

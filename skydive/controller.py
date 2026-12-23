@@ -291,6 +291,26 @@ class AgentController:
         self._pending_prompts: list[tuple[str, threading.Event | None]] = []
         self._pending_gate: tuple[threading.Event, dict] | None = None
         self._turn_seq = 0
+        self._email_agent = None
+        self._current_email_draft = None
+        self.computer_use = None
+
+    def get_computer_use(self):
+        if self.computer_use is None:
+            from .computer_use import ComputerUseEngine
+            self.computer_use = ComputerUseEngine(
+                gate=self.gate,
+                on_state_change=lambda st: self._emit("screen_activity", st.cursor_active, st.current_step),
+            )
+        return self.computer_use
+
+    def get_email_agent(self):
+        if self._email_agent is None:
+            from .email_agent import EmailAgent
+            d_dir = self.settings.data_dir if self.settings else Path("data")
+            a_dirs = self.settings.allowed_dirs if self.settings else []
+            self._email_agent = EmailAgent(d_dir, a_dirs)
+        return self._email_agent
 
     def start(self) -> None:
         threading.Thread(target=self._warmup, daemon=True, name="anu-warmup").start()
@@ -581,6 +601,11 @@ class AgentController:
         from .tab_control import capture_active_target
         self._captured_target = capture_active_target()
 
+    def _on_speech_onset(self) -> None:
+        """Snapshot active window and show live listening caption immediately when speech starts."""
+        self._snapshot_target()
+        self._emit("stt_partial", "Listening...")
+
     def _submit_partial_audio(self, wav_bytes: bytes) -> None:
         """Single-slot non-blocking live partial STT caption worker (drops stale chunks)."""
         with self._partial_lock:
@@ -616,13 +641,14 @@ class AgentController:
                     if gc_client is not None:
                         lang_note = (
                             "Hindi (Devanagari script)" if self.language == "hindi"
-                            else ("English" if self.language == "english" else "English or Roman Hinglish")
+                            else ("English" if self.language == "english" else "the exact language spoken (auto-detect Hindi, English, Hinglish, etc.)")
                         )
+                        mdl = (self.settings.gemini_model if self.settings else "") or "gemini-2.5-flash"
                         r = gc_client.models.generate_content(
-                            model="gemini-3.5-flash-lite",
+                            model=mdl,
                             contents=[types.Content(role="user", parts=[
                                 types.Part.from_bytes(data=wav, mime_type="audio/wav"),
-                                types.Part(text=f"Transcribe this partial speech snippet strictly in {lang_note}. Output ONLY the spoken words, no quotes."),
+                                types.Part(text=f"Auto-detect the spoken language and transcribe this partial speech snippet in {lang_note}. Output ONLY the spoken words, no quotes."),
                             ])],
                             config=types.GenerateContentConfig(max_output_tokens=36),
                         )
@@ -670,15 +696,16 @@ class AgentController:
             try:
                 lang_note = (
                     "Hindi (Devanagari script)" if self.language == "hindi"
-                    else ("English" if self.language == "english" else "English or Roman Hinglish")
+                    else ("English" if self.language == "english" else "the exact language spoken (auto-detect Hindi, English, Hinglish, etc.)")
                 )
                 with tracker.measure("asr.final"):
+                    mdl = (self.settings.gemini_model if self.settings else "") or "gemini-2.5-flash"
                     r = gc_client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
+                        model=mdl,
                         contents=[types.Content(role="user", parts=[
                             types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                             types.Part(text=(
-                                f"Transcribe ONLY clear human speech directed at the assistant strictly in {lang_note}. "
+                                f"Auto-detect the user's spoken language and transcribe ONLY clear human speech directed at the assistant in {lang_note}. "
                                 "If there is silence, fan/room noise, breathing, coughing, clicks, background chatter, or no clear words, "
                                 "reply EXACTLY: NO_SPEECH. Never guess or repeat previous requests."
                             )),
@@ -744,18 +771,18 @@ class AgentController:
         with self._partial_lock:
             self._partial_gen += 1
             self._partial_latest = None
-        play_chime("start")
+        threading.Thread(target=play_chime, args=("start",), daemon=True).start()
         try:
             with self._mic_lock:
                 audio = record_utterance(
                     wait_start=7.5,
-                    silence=0.50,
+                    silence=0.36,
                     max_seconds=22.0,
                     stop_ev=self._hf_stop,
                     on_level=lambda r: self._emit("level", r),
-                    on_speech_start=self._snapshot_target,
+                    on_speech_start=self._on_speech_onset,
                     on_partial_audio=self._submit_partial_audio,
-                    partial_interval=0.55,
+                    partial_interval=0.32,
                     device=self.mic_device,
                     noise_cancel=self.noise_cancellation,
                 )
@@ -800,16 +827,17 @@ class AgentController:
         # Stop wake listener cleanly so it never fights Hands-Free for the microphone
         self._wake_stop.set()
         self._hf_stop.clear()
+        if self.speaker:
+            self.speaker.interrupt()
+        self._emit("state", "listening", "")
         threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
 
     def _hands_free_worker(self) -> None:
         from .voice import audio_to_wav_bytes, play_chime, record_utterance
 
-        if self.speaker:
-            self.speaker.wait()
-        play_chime("start")
+        threading.Thread(target=play_chime, args=("start",), daemon=True).start()
 
-        shown_listening = False
+        shown_listening = True
         err_streak = 0
         while self.hands_free and not self._hf_stop.is_set() and not self._closing:
             if self.mic_muted or self.busy or (self.speaker and self.speaker.is_speaking()):
@@ -823,13 +851,13 @@ class AgentController:
                 with self._mic_lock:
                     audio = record_utterance(
                         wait_start=4.0,
-                        silence=0.50,
+                        silence=0.36,
                         max_seconds=22.0,
                         stop_ev=self._hf_stop,
                         on_level=lambda r: self._emit("level", r),
-                        on_speech_start=self._snapshot_target,
+                        on_speech_start=self._on_speech_onset,
                         on_partial_audio=self._submit_partial_audio,
-                        partial_interval=0.55,
+                        partial_interval=0.32,
                         device=self.mic_device,
                         noise_cancel=self.noise_cancellation,
                     )
@@ -862,7 +890,6 @@ class AgentController:
             done_ev.wait()
             if self.speaker:
                 self.speaker.wait()
-            self._hf_stop.wait(0.15)
 
     def test_mic(self) -> None:
         def _run():
@@ -1290,6 +1317,37 @@ class AgentController:
                 self._emit("music", title, artist, self.music_playing)
                 self.speak(res.message)
                 return
+            if res.kind == "whatsapp_confirm":
+                from .whatsapp_skill import WhatsAppSkill
+                wa = WhatsAppSkill()
+                data = res.data or {}
+                ok_auth = self.confirm_ui(res.message, allow_always=False)
+                if not ok_auth:
+                    msg = "Cancelled WhatsApp action."
+                    self._emit("completed", msg)
+                    self.speak(msg)
+                    return
+                if res.intent == "whatsapp_send":
+                    r = wa.send_message(
+                        data.get("contact", ""), data.get("message", ""),
+                        approved=True, share_names=self.share_button_names, cancel_ev=self._cancel_ev,
+                    )
+                else:
+                    r = wa.start_call(
+                        data.get("contact", ""), video=bool(data.get("video")),
+                        approved=True, share_names=self.share_button_names, cancel_ev=self._cancel_ev,
+                    )
+                if r.get("ok"):
+                    msg = f"Done: {data.get('contact', '')}."
+                    self._emit("completed", msg)
+                else:
+                    msg = r.get("error", "WhatsApp action failed.")
+                    self._emit("error", msg)
+                    self.speak(msg)
+                return
+            if res.kind in ("email_compose", "email_refine", "email_read", "email_save_draft"):
+                self._handle_email_command(res.kind, res.data or {})
+                return
             if res.ok:
                 self._emit("completed", res.message)
                 if res.intent not in _SILENT_ACTION_INTENTS:
@@ -1369,6 +1427,64 @@ class AgentController:
             msg = f"Memory error: {redact_secrets(str(e))[:100]}"
             self._emit("error", msg)
             self.speak(msg)
+
+    def _email_llm_fn(self, prompt: str) -> str:
+        if self.agent is None:
+            return ""
+        try:
+            turn = self.agent.provider.complete("You are a concise, accurate email drafting assistant.", [], None, max_tokens=320)
+            return turn.text
+        except Exception:
+            return ""
+
+    def _handle_email_command(self, kind: str, data: dict[str, Any]) -> None:
+        from .email_agent import validate_email_address
+        ag = self.get_email_agent()
+        if kind == "email_compose":
+            raw_to = str(data.get("to") or "").strip()
+            to_addr = raw_to if validate_email_address(raw_to) else ""
+            instr = str(data.get("query") or "").strip()
+            if raw_to and not to_addr:
+                instr = f"To {raw_to}: {instr}".strip()
+            draft, err = ag.draft_from_prompt(instr, to=to_addr, provider="gmail")
+            if err or draft is None:
+                self._emit("error", err or "Could not draft email.")
+                return
+            self._current_email_draft = draft
+            self._emit("email_draft", draft)
+            msg = "Email draft ready. Review and approve to send."
+            self._emit("completed", msg)
+            self.speak(msg)
+        elif kind == "email_refine":
+            if self._current_email_draft is None:
+                self._emit("error", "No active email draft to update.")
+                return
+            draft = ag.refine_draft(self._current_email_draft, str(data.get("query") or ""))
+            self._current_email_draft = draft
+            self._emit("email_draft", draft)
+            self._emit("completed", "Updated email draft.")
+        elif kind == "email_read":
+            if self._current_email_draft is None:
+                self.speak("No email draft is open right now.")
+                return
+            d = self._current_email_draft
+            self.speak(f"Subject: {d.subject}. {d.body}")
+        elif kind == "email_save_draft":
+            if self._current_email_draft is None:
+                self._emit("error", "No email draft to save.")
+                return
+            r = ag.save_draft(self._current_email_draft)
+            msg = r.get("message") or r.get("error") or "Draft saved."
+            self._emit("completed" if r.get("ok") else "error", msg)
+            self.speak(msg)
+
+    def save_email_draft(self, draft) -> dict[str, Any]:
+        self._current_email_draft = draft
+        return self.get_email_agent().save_draft(draft)
+
+    def approve_send_email(self, draft) -> dict[str, Any]:
+        self._current_email_draft = draft
+        return self.get_email_agent().send_draft(draft, approved=True)
 
     def retry_last(self) -> None:
         if self.last_prompt and not self.busy:

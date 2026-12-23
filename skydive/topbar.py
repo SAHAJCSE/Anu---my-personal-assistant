@@ -136,6 +136,7 @@ class AnuFloatingUI:
         self._drag_offset = (0, 0)
         self._has_placeholder = True
         self._settings_win: tk.Toplevel | None = None
+        self._email_win: tk.Toplevel | None = None
         self._settings_tab = "general"
         self._mic_choices: list[tuple[int | None, str]] = [(None, "Default Microphone")]
         self._gate_active = False
@@ -983,7 +984,81 @@ class AnuFloatingUI:
             self._esc_listener.daemon = True
             self._esc_listener.start()
         except Exception:
+            self._start_win32_hotkey_hook()
+
+    def _start_win32_hotkey_hook(self) -> None:
+        """Zero-dependency native Windows global hotkey listener (works without pynput or window focus)."""
+        if not sys.platform.startswith("win"):
             self._esc_listener = None
+            return
+        import ctypes
+        import threading as _th
+        import time as _t
+
+        user32 = ctypes.windll.user32
+        VK_CONTROL, VK_SPACE, VK_M, VK_ESCAPE, VK_RETURN = 0x11, 0x20, 0x4D, 0x1B, 0x0D
+
+        def _down(vk: int) -> bool:
+            return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+        def _poll() -> None:
+            prev_hf = False
+            prev_mute = False
+            prev_esc = False
+            prev_enter = False
+            last_hf_ts = 0.0
+            last_mute_ts = 0.0
+            while not self.ctrl._closing:
+                ctrl = _down(VK_CONTROL)
+                space = _down(VK_SPACE)
+                m = _down(VK_M)
+                esc = _down(VK_ESCAPE)
+                enter = _down(VK_RETURN)
+                now = _t.monotonic()
+
+                mute_combo = ctrl and space and m
+                if mute_combo and not prev_mute and (now - last_mute_ts >= 0.30):
+                    last_mute_ts = now
+                    self.ctrl.events.put(("toggle_mute",))
+                prev_mute = mute_combo
+
+                hf_combo = ctrl and space and not m
+                if hf_combo and not prev_hf and (now - last_hf_ts >= 0.35):
+                    last_hf_ts = now
+                    self.ctrl.events.put(("toggle_hands_free",))
+                prev_hf = hf_combo
+
+                if enter and not prev_enter:
+                    speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
+                    if (
+                        self.ctrl.listening_once
+                        or self.ctrl.hands_free
+                        or speaking
+                        or self.state in ("listening", "understanding", "working")
+                    ):
+                        self.ctrl.events.put(("global_enter",))
+                prev_enter = enter
+
+                if esc and not prev_esc:
+                    speaking = bool(self.ctrl.speaker and self.ctrl.speaker.is_speaking())
+                    settings_open = bool(self._settings_win and self._settings_win.winfo_exists())
+                    cap_open = bool(self.cap_win.winfo_viewable())
+                    if (
+                        self.ctrl.listening_once
+                        or self.ctrl.hands_free
+                        or self.ctrl.busy
+                        or speaking
+                        or settings_open
+                        or self._gate_active
+                        or cap_open
+                        or self.state != "idle"
+                    ):
+                        self.ctrl.events.put(("global_escape",))
+                prev_esc = esc
+
+                _t.sleep(0.025)
+
+        _th.Thread(target=_poll, daemon=True, name="anu-win32-hotkeys").start()
 
     def _start_drag(self, event) -> None:
         self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
@@ -1062,6 +1137,112 @@ class AnuFloatingUI:
         self.root.after(4, self._drain_events)
 
     # ------------------------------------------------------------------ Hidden Settings Window
+    def _open_email_composer(self, draft) -> None:
+        if self._email_win and self._email_win.winfo_exists():
+            try:
+                self._email_win.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        self._email_win = win
+        win.title("Anu — Email Composer")
+        win.configure(bg=SET_BG)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        w, h = 540, 500
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(86, (sh - h) // 2)}")
+        apply_smooth_window(win, PILL_LINE)
+
+        hdr = tk.Frame(win, bg=SET_BG, padx=16, pady=10)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Email Composer & Preview", fg=TEXT, bg=SET_BG, font=("Segoe UI Semibold", 11)).pack(side="left")
+        prov_var = tk.StringVar(value=getattr(draft, "provider", "gmail") or "gmail")
+        ttk.Combobox(hdr, textvariable=prov_var, values=["gmail", "outlook"], state="readonly", width=10).pack(side="right")
+
+        form = tk.Frame(win, bg=SET_CARD, padx=14, pady=10, highlightbackground=PILL_LINE, highlightthickness=1)
+        form.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+
+        def _row(label: str, initial: str) -> tk.StringVar:
+            r = tk.Frame(form, bg=SET_CARD)
+            r.pack(fill="x", pady=3)
+            tk.Label(r, text=label, fg=SUB, bg=SET_CARD, font=("Segoe UI Semibold", 8), width=8, anchor="w").pack(side="left")
+            v = tk.StringVar(value=initial)
+            tk.Entry(r, textvariable=v, bg=PILL_BG, fg=TEXT, relief="flat", font=("Segoe UI", 9),
+                     highlightbackground=PILL_LINE, highlightthickness=1).pack(side="left", fill="x", expand=True, ipady=3)
+            return v
+
+        to_v = _row("To", getattr(draft, "to", ""))
+        cc_v = _row("CC", getattr(draft, "cc", ""))
+        bcc_v = _row("BCC", getattr(draft, "bcc", ""))
+        subj_v = _row("Subject", getattr(draft, "subject", ""))
+
+        att_list = list(getattr(draft, "attachments", []) or [])
+        att_lbl = tk.Label(form, text=f"Attachments: {', '.join(att_list) if att_list else 'None'}",
+                           fg=MUTED, bg=SET_CARD, font=("Segoe UI", 8), anchor="w")
+        att_lbl.pack(fill="x", pady=(4, 4))
+
+        body_txt = tk.Text(form, bg=PILL_BG, fg=TEXT, relief="flat", font=("Segoe UI", 9),
+                           wrap="word", height=11, padx=8, pady=6, highlightbackground=PILL_LINE, highlightthickness=1)
+        body_txt.pack(fill="both", expand=True, pady=(2, 4))
+        body_txt.insert("1.0", getattr(draft, "body", ""))
+
+        status_lbl = tk.Label(win, text="Review before sending.", fg=SUB, bg=SET_BG, font=("Segoe UI", 8), anchor="w")
+        status_lbl.pack(fill="x", padx=16, pady=(0, 4))
+
+        def _sync_draft():
+            draft.provider = prov_var.get()
+            draft.to = to_v.get().strip()
+            draft.cc = cc_v.get().strip()
+            draft.bcc = bcc_v.get().strip()
+            draft.subject = subj_v.get().strip()
+            draft.body = body_txt.get("1.0", "end-1c").strip()
+            draft.attachments = list(att_list)
+            return draft
+
+        def _attach():
+            from tkinter import filedialog
+            from .email_agent import validate_attachments
+            chosen = filedialog.askopenfilename(parent=win, title="Select Attachment")
+            if not chosen:
+                return
+            allowed = self.ctrl.settings.allowed_dirs if self.ctrl.settings else []
+            ok_paths, err = validate_attachments([chosen], allowed)
+            if err:
+                status_lbl.configure(text=err, fg=RED)
+                return
+            att_list.extend(str(p) for p in ok_paths)
+            att_lbl.configure(text=f"Attachments: {', '.join(Path(a).name for a in att_list)}")
+
+        def _save_draft():
+            d = _sync_draft()
+            res = self.ctrl.save_email_draft(d)
+            status_lbl.configure(text=res.get("message") or res.get("error", ""), fg=GREEN if res.get("ok") else RED)
+
+        def _approve_send():
+            d = _sync_draft()
+            res = self.ctrl.approve_send_email(d)
+            if res.get("ok"):
+                status_lbl.configure(text=res.get("message", "Sent!"), fg=GREEN)
+                win.after(900, win.destroy)
+            else:
+                status_lbl.configure(text=res.get("error", "Send failed."), fg=RED)
+
+        foot = tk.Frame(win, bg=SET_BG, padx=14, pady=8)
+        foot.pack(fill="x")
+        RoundedButton(foot, text="Attach", command=_attach, bg=SET_CARD, hover_bg=SET_ACTIVE,
+                      active_bg="#cbd5e1", fg=TEXT, border=PILL_LINE, parent_bg=SET_BG, radius=10,
+                      padx=10, pady=2, width=72, height=28).pack(side="left")
+        RoundedButton(foot, text="Cancel", command=win.destroy, bg=SET_CARD, hover_bg="#fee2e2",
+                      active_bg="#fecaca", fg=RED, border=PILL_LINE, parent_bg=SET_BG, radius=10,
+                      padx=10, pady=2, width=72, height=28).pack(side="right", padx=(6, 0))
+        RoundedButton(foot, text="Approve & Send", command=_approve_send, bg=GREEN, hover_bg="#15803d",
+                      active_bg="#166534", fg="#ffffff", border=GREEN, parent_bg=SET_BG, radius=10,
+                      padx=12, pady=2, width=118, height=28).pack(side="right", padx=(6, 0))
+        RoundedButton(foot, text="Save Draft", command=_save_draft, bg=self.accent, hover_bg="#1d4ed8",
+                      active_bg="#1e40af", fg="#ffffff", border=self.accent, parent_bg=SET_BG, radius=10,
+                      padx=12, pady=2, width=96, height=28).pack(side="right")
+
     def toggle_settings(self) -> None:
         if self._settings_win and self._settings_win.winfo_exists():
             self._settings_win.destroy()
@@ -1788,6 +1969,16 @@ class AnuFloatingUI:
                 self.music_sub.configure(text=sub)
                 self.play_btn.configure(text="⏸" if playing else "▶")
                 self._render_state("music")
+            elif kind == "screen_activity":
+                _, cursor_active, step_txt = ev
+                self.status_dot_cv.itemconfigure(
+                    self.status_dot_id,
+                    fill=self.accent if cursor_active else ("#f59e0b" if self.ctrl.mic_muted else GREEN),
+                )
+                if cursor_active and step_txt:
+                    self._show_caption(step_txt, dot_color=self.accent)
+            elif kind == "email_draft":
+                self._open_email_composer(ev[1])
             elif kind == "global_escape":
                 self._on_escape()
             elif kind == "global_enter":

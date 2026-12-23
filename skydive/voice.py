@@ -223,7 +223,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 else:
                     quiet += block_sec
                 now = time.time()
-                if on_partial_audio and (now - last_partial_t >= partial_interval) and active_frames >= 8:
+                if on_partial_audio and (now - last_partial_t >= partial_interval) and active_frames >= 4:
                     last_partial_t = now
                     try:
                         snap = np.concatenate(chunks).astype("float32")
@@ -334,6 +334,10 @@ class Speaker:
         self.on_chunk = on_chunk
         self.text_q: queue.Queue = queue.Queue()
         self.audio_q: queue.Queue = queue.Queue()
+        self._seq = 0
+        self._next_enqueue_seq = 0
+        self._ready_slots: dict[int, tuple] = {}
+        self._order_lock = threading.Lock()
         self._synthesizing = False
         self._playing = False
         self._pygame = None
@@ -348,7 +352,8 @@ class Speaker:
             self._channel.set_volume(self.volume)
         except Exception:
             pass
-        threading.Thread(target=self._synth_worker, daemon=True, name="skydive-tts-synth").start()
+        for i in range(2):
+            threading.Thread(target=self._synth_worker, daemon=True, name=f"skydive-tts-synth-{i}").start()
         threading.Thread(target=self._play_worker, daemon=True, name="skydive-tts-play").start()
 
     def set_volume(self, volume: float) -> None:
@@ -366,6 +371,8 @@ class Speaker:
         cleaned = _clean_for_speech(text)
         if not cleaned:
             return
+        seq = self._seq
+        self._seq += 1
         self.text_q.put((
             self.gen,
             cleaned,
@@ -375,15 +382,28 @@ class Speaker:
                 "rate": rate if rate is not None else self.rate,
                 "volume": volume if volume is not None else self.volume,
             },
+            seq,
         ))
 
     def say(self, text: str) -> None:
         cleaned = _clean_for_speech(text)
         if cleaned:
-            self.text_q.put((self.gen, cleaned, None))
+            with self._order_lock:
+                seq = self._seq
+                self._seq += 1
+            self.text_q.put((self.gen, cleaned, None, seq))
 
     def interrupt(self) -> None:
         self.gen += 1
+        with self._order_lock:
+            self._next_enqueue_seq = self._seq
+            for slot in self._ready_slots.values():
+                if len(slot) >= 3 and isinstance(slot[2], str) and os.path.exists(slot[2]):
+                    try:
+                        os.remove(slot[2])
+                    except OSError:
+                        pass
+            self._ready_slots.clear()
         self._synthesizing = False
         self._playing = False
         for q in (self.text_q, self.audio_q):
@@ -413,7 +433,7 @@ class Speaker:
         self.text_q.join()
         self.audio_q.join()
         while self._playing or (self._channel and self._channel.get_busy()):
-            time.sleep(0.025)
+            time.sleep(0.012)
 
     def is_speaking(self) -> bool:
         try:
@@ -505,16 +525,33 @@ class Speaker:
         voices = [use_voice]
         if use_voice != "en-IN-NeerjaNeural":
             voices.append("en-IN-NeerjaNeural")
-        for attempt in range(3):
-            v = voices[min(attempt, len(voices) - 1)]
+        for attempt, v in enumerate(voices):
             try:
                 await edge_tts.Communicate(text, v, rate=use_rate, pitch=use_pitch).save(path)
                 if os.path.exists(path) and os.path.getsize(path) > 100:
                     return True
             except Exception:
                 pass
-            await asyncio.sleep(0.2 * (attempt + 1))
+            if attempt + 1 < len(voices):
+                await asyncio.sleep(0.05)
         return False
+
+    def _submit_ordered_audio(self, seq: int, payload: tuple | None) -> None:
+        with self._order_lock:
+            if payload is not None:
+                self._ready_slots[seq] = payload
+            else:
+                self._ready_slots[seq] = ()
+            while self._next_enqueue_seq in self._ready_slots:
+                item = self._ready_slots.pop(self._next_enqueue_seq)
+                self._next_enqueue_seq += 1
+                if item and item[0] == self.gen:
+                    self.audio_q.put(item)
+                elif item and len(item) >= 3 and isinstance(item[2], str) and os.path.exists(item[2]):
+                    try:
+                        os.remove(item[2])
+                    except OSError:
+                        pass
 
     def _synth_worker(self) -> None:
         import asyncio
@@ -522,12 +559,16 @@ class Speaker:
         asyncio.set_event_loop(loop)
         while True:
             item = self.text_q.get()
-            if len(item) == 3:
+            if len(item) == 4:
+                gen, text, ov, seq = item
+            elif len(item) == 3:
                 gen, text, ov = item
+                seq = -1
             else:
                 gen, text = item
-                ov = None
+                ov, seq = None, -1
             self._synthesizing = True
+            payload: tuple | None = None
             try:
                 if gen != self.gen:
                     continue
@@ -539,6 +580,10 @@ class Speaker:
                                 nxt = self.text_q.get_nowait()
                                 self.text_q.task_done()
                                 n_gen, n_text = nxt[0], nxt[1]
+                                n_seq = nxt[3] if len(nxt) == 4 else -1
+                                if n_seq >= 0:
+                                    with self._order_lock:
+                                        self._ready_slots[n_seq] = ()
                                 if n_gen == gen:
                                     merged.append(n_text)
                             except queue.Empty:
@@ -573,7 +618,7 @@ class Speaker:
                         )
 
                     if ok and gen == self.gen:
-                        self.audio_q.put((gen, full_text, path, use_vol))
+                        payload = (gen, full_text, path, use_vol)
                     else:
                         if path and os.path.exists(path):
                             try:
@@ -581,10 +626,14 @@ class Speaker:
                             except OSError:
                                 pass
                         if not ok and gen == self.gen:
-                            self.audio_q.put((gen, full_text, None, use_vol))
+                            payload = (gen, full_text, None, use_vol)
                 else:
-                    self.audio_q.put((gen, text, None, self.volume))
+                    payload = (gen, text, None, self.volume)
             finally:
+                if seq >= 0:
+                    self._submit_ordered_audio(seq, payload)
+                elif payload is not None:
+                    self.audio_q.put(payload)
                 if self.text_q.empty():
                     self._synthesizing = False
                 self.text_q.task_done()
@@ -679,7 +728,7 @@ class SentenceChunker:
                 self.buf = rest
                 continue
             # First sentence flushes fast so audio starts immediately; subsequent chunks merge short clauses
-            min_len = 10 if self._emitted == 0 else 42
+            min_len = 18 if self._emitted == 0 else 65
             if len(cleaned) < min_len and not rest.strip():
                 return
             if len(cleaned) < min_len and rest.strip():
@@ -741,11 +790,15 @@ class Listener:
         elif mode == "english":
             whisper_lang = "en"
             prompt = ENGLISH_PROMPT
+        elif mode == "auto":
+            whisper_lang = None
+            prompt = None
         else:
-            whisper_lang = "en"
+            # Auto-detect spoken language (Hindi, English, Hinglish, etc.) instead of forcing English
+            whisper_lang = None
             prompt = HINGLISH_PROMPT
         norm_audio = normalize_speech_audio(audio)
-        segs, _ = self.model.transcribe(
+        segs, info = self.model.transcribe(
             norm_audio,
             language=whisper_lang,
             initial_prompt=prompt,
@@ -756,6 +809,7 @@ class Listener:
             log_prob_threshold=-1.2,
             condition_on_previous_text=False,
         )
+        self.last_detected_language = getattr(info, "language", None)
         text = " ".join(s.text.strip() for s in segs).strip()
         if text.lower().strip(" .!?,") in ("", "you", "thank you", "thanks for watching"):
             return ""

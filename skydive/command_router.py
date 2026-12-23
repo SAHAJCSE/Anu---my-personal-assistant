@@ -319,6 +319,33 @@ _RE_WHATSAPP_CHAT = re.compile(
     r"|^whatsapp\s+(?:pe|par|mein|me|open)\s+(.+?)(?:\s+ka)?\s*(?:chat(?:\s+khol(?:o| de)?)?|khol(?:o| de))$",
     re.I,
 )
+_RE_WHATSAPP_SEARCH = re.compile(
+    r"^(?:search\s+(?:my\s+chats\s+for\s+|for\s+)?(.+?)\s+(?:in|on)\s+whatsapp|search\s+whatsapp\s+(?:for\s+)?(.+))$",
+    re.I,
+)
+_RE_WHATSAPP_SEND = re.compile(
+    r"^(?:send\s+(?:a\s+)?(?:whatsapp\s+)?(?:message\s+to\s+|to\s+)?(.+?)\s+(?:a\s+message\s+)?(?:saying|that)\s+(.+?)"
+    r"|whatsapp\s+(?:message\s+)?(.+?)\s+(?:saying|that)\s+(.+))$",
+    re.I,
+)
+_RE_WHATSAPP_CALL = re.compile(
+    r"^(video\s+)?call\s+(.+?)(?:\s+(?:on|in)\s+whatsapp)?$",
+    re.I,
+)
+_RE_EMAIL_COMPOSE = re.compile(
+    r"^(?:write|draft|compose|send)\s+(?:an?\s+|a\s+)?(?:professional\s+)?(?:email|mail)(?:\s+to\s+(.+?))?(?:\s+(?:about|asking|saying|for|that)\s+(.+))?$"
+    r"|^email\s+(.+?)\s+(?:about|asking|saying|that)\s+(.+)$",
+    re.I,
+)
+_RE_EMAIL_REFINE = re.compile(
+    r"^(?:make\s+(?:this|the)\s+email\s+(shorter|more\s+professional|concise|polite)"
+    r"|make\s+it\s+(shorter|more\s+professional|concise|polite)"
+    r"|add\s+(?:a\s+)?subject(?:\s+(.+))?"
+    r"|change\s+(?:the\s+)?recipient\s+to\s+(.+))$",
+    re.I,
+)
+_RE_EMAIL_READ = re.compile(r"^read\s+(?:the\s+|this\s+)?email\s+(?:aloud|out\s+loud)$", re.I)
+_RE_EMAIL_SAVE = re.compile(r"^(?:(?:just\s+)?draft\s+it|save\s+(?:this\s+|the\s+)?draft)$", re.I)
 _RE_LANG_SWITCH = re.compile(
     r"(?:(?:speak|talk|reply|chat|respond|switch|change|set)(?:\s+(?:language|to))?(?:\s+(?:in|to))?\s+(hindi|english|hinglish)"
     r"|(hindi|english|hinglish)\s+(?:mode|language)"
@@ -457,6 +484,39 @@ class CommandParser:
             who = (m_wa.group(1) or m_wa.group(2) or "").strip(" .!?")
             if who:
                 return Command(intent="whatsapp_chat", mode="action", query=who, raw=raw_text)
+
+        m_ws = _RE_WHATSAPP_SEARCH.match(cleaned)
+        if m_ws:
+            q = (m_ws.group(1) or m_ws.group(2) or "").strip(" .!?")
+            if q:
+                return Command(intent="whatsapp_search", mode="action", query=q, raw=raw_text)
+
+        m_wsend = _RE_WHATSAPP_SEND.match(cleaned)
+        if m_wsend:
+            who = (m_wsend.group(1) or m_wsend.group(3) or "").strip(" .!?")
+            msg = (m_wsend.group(2) or m_wsend.group(4) or "").strip()
+            if who and msg:
+                return Command(intent="whatsapp_send", mode="action", query=who, extra={"message": msg}, raw=raw_text)
+
+        m_wcall = _RE_WHATSAPP_CALL.match(cleaned)
+        if m_wcall:
+            is_vid = bool(m_wcall.group(1))
+            who = (m_wcall.group(2) or "").strip(" .!?")
+            if who and "@" not in who:
+                return Command(intent="whatsapp_call", mode="action", query=who, extra={"video": is_vid}, raw=raw_text)
+
+        if _RE_EMAIL_READ.fullmatch(norm):
+            return Command(intent="email_read", mode="state", raw=raw_text)
+        if _RE_EMAIL_SAVE.fullmatch(norm):
+            return Command(intent="email_save_draft", mode="action", raw=raw_text)
+        m_er = _RE_EMAIL_REFINE.match(cleaned)
+        if m_er:
+            return Command(intent="email_refine", mode="state", query=cleaned, raw=raw_text)
+        m_ec = _RE_EMAIL_COMPOSE.match(cleaned)
+        if m_ec:
+            who = (m_ec.group(1) or m_ec.group(3) or "").strip(" .!?")
+            instr = (m_ec.group(2) or m_ec.group(4) or cleaned).strip()
+            return Command(intent="email_compose", mode="state", query=instr, extra={"to": who}, raw=raw_text)
 
         m_fast_hi = _RE_FAST_OPEN_HI.match(norm)
         if m_fast_hi:
@@ -1146,13 +1206,37 @@ class CommandEngine:
             return ExecutionResult(True, intent, "Subscribed!", data=r)
 
         if intent == "whatsapp_chat":
-            from . import mouse_engine
+            from .whatsapp_skill import WhatsAppSkill
             share_names = bool((cmd.extra or {}).get("share_names", self.share_button_names))
-            r = mouse_engine.open_whatsapp_chat(cmd.query, share_names=share_names, cancel_ev=cancel_ev, req_id=rid)
+            r = WhatsAppSkill().open_chat(cmd.query, share_names=share_names, cancel_ev=cancel_ev)
             if not r.get("ok"):
                 return ExecutionResult(False, intent, r.get("error", f"Could not open {cmd.query}'s WhatsApp chat."), kind="error", data=r)
             who = r.get("contact", cmd.query)
             return ExecutionResult(True, intent, f"Opened {who} chat in WhatsApp.", data=r)
+
+        if intent == "whatsapp_search":
+            from .whatsapp_skill import WhatsAppSkill
+            share_names = bool((cmd.extra or {}).get("share_names", self.share_button_names))
+            r = WhatsAppSkill().search_chats(cmd.query, share_names=share_names, cancel_ev=cancel_ev)
+            if not r.get("ok"):
+                return ExecutionResult(False, intent, r.get("error", "WhatsApp search failed."), kind="error", data=r)
+            matches = [m.get("name", "") for m in (r.get("matches") or []) if m.get("name")]
+            msg = f"Found in WhatsApp: {', '.join(matches[:3])}." if matches else f"Searched WhatsApp for {cmd.query}."
+            return ExecutionResult(True, intent, msg, data=r)
+
+        if intent in ("whatsapp_send", "whatsapp_call"):
+            # Always require explicit confirmation in controller/Gate — never auto-send or auto-call!
+            ex = cmd.extra or {}
+            if intent == "whatsapp_send":
+                msg = f"Confirm sending WhatsApp message to {cmd.query}: \"{ex.get('message', '')}\""
+            else:
+                kind = "video call" if ex.get("video") else "voice call"
+                msg = f"Confirm starting WhatsApp {kind} with {cmd.query}?"
+            return ExecutionResult(True, intent, msg, kind="whatsapp_confirm", data={"contact": cmd.query, **ex})
+
+        if intent in ("email_compose", "email_refine", "email_read", "email_save_draft"):
+            ex = cmd.extra or {}
+            return ExecutionResult(True, intent, cmd.query or intent, kind=intent, data={"query": cmd.query, **ex})
 
         if intent == "set_language":
             return ExecutionResult(

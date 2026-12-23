@@ -353,8 +353,8 @@ def _foreground_non_anu_hwnd() -> int:
 def find_uia_elements(
     query: str,
     hwnd: int | None = None,
-    max_nodes: int = 320,
-    timeout_sec: float = 0.45,
+    max_nodes: int = 180,
+    timeout_sec: float = 0.22,
     req_id: str = "",
 ) -> list[UIElementInfo]:
     """Find clickable UI elements matching `query` via Windows IUIAutomation."""
@@ -413,6 +413,9 @@ def find_uia_elements(
                                 cx = int((rect.left + rect.right) // 2)
                                 cy = int((rect.top + rect.bottom) // 2)
                                 hits.append(UIElementInfo(name=name, control_type=ctype, x=cx, y=cy, width=w, height=h, score=score))
+                                if score >= 100 and ctype in _CLICKABLE_CTYPES:
+                                    hits.sort(key=lambda e: (-e.score, len(e.name)))
+                                    return hits
                 except Exception:
                     pass
 

@@ -116,5 +116,13 @@ Output executable: `dist\AnuSetup.exe`
 ## Running Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_voice_and_topbar.py tests/test_anu_optimizations.py -q
+.\.venv\Scripts\python.exe -m pytest tests/test_voice_and_topbar.py tests/test_anu_optimizations.py tests/test_anu_2_real_time_and_email.py -q
 ```
+
+---
+
+## ANU 2.0 Modules
+
+- **Real-Time Computer-Use Engine** (`skydive/computer_use.py`): `ScreenStream` (adaptive sampling & change detection), `VisualPerception`, `WindowManager`, `ActionExecutor` (UIA -> Win32 -> Visual/OCR -> Coords + manual takeover detection), `ActionPlanner`, `ApprovalManager`, and `TaskStateManager`.
+- **WhatsApp Automation Skill** (`skydive/whatsapp_skill.py`, `skydive/tools/whatsapp_tools.py`): Search chats, disambiguate contacts, verify opened chat headers, and gate message sending / voice & video calls behind explicit authorization.
+- **Email Intelligence** (`skydive/email_agent.py`, `skydive/tools/email_tools.py`): Voice/text email drafting, refinement, summarization, DPAPI-encrypted OAuth `TokenStore`, `GmailProvider`, `OutlookProvider` (with browser fallback), and a minimal floating Email Composer & Preview UI.

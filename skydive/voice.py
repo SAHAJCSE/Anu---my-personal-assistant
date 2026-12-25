@@ -146,10 +146,10 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
     except Exception:
         sr = SAMPLE_RATE
     from .audio_level import AudioLevelTracker
-    block_sec = 0.032  # ~31 Hz real-time updates for crisp bar sync
+    block_sec = 0.020  # 20 ms low-latency frames (50 Hz real-time bar sync)
     block = int(sr * block_sec)
-    preroll = collections.deque(maxlen=15)  # ~0.48s pre-roll so first word is never clipped
-    noise_chunks = collections.deque(maxlen=16)
+    preroll = collections.deque(maxlen=20)  # ~0.40s pre-roll so first syllable is never clipped
+    noise_chunks = collections.deque(maxlen=20)
     level_tracker = AudioLevelTracker(bars=28, sample_rate=sr) if on_level else None
     chunks = []
     ambient = []
@@ -182,11 +182,11 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                 except Exception:
                     pass
 
-            if not started and adaptive_thresh is None and len(ambient) < 3:
+            if not started and adaptive_thresh is None and len(ambient) < 2:
                 ambient.append(rms)
                 preroll.append(mono)
                 noise_chunks.append(mono)
-                if len(ambient) == 3:
+                if len(ambient) == 2:
                     floor = float(np.median(ambient))
                     adaptive_thresh = max(0.0020, min(0.015, floor * 1.9))
                 continue
@@ -200,7 +200,7 @@ def record_utterance(wait_start: float = 2.0, silence: float = 0.5, max_seconds:
                     noise_chunks.append(mono)
                 if is_loud:
                     active_streak += 1
-                    if active_streak >= 3 or rms > cur_thresh * 1.8:
+                    if active_streak >= 2 or rms > cur_thresh * 1.8:
                         started = True
                         chunks.extend(preroll)
                         active_frames = active_streak
@@ -814,6 +814,128 @@ class Listener:
         if text.lower().strip(" .!?,") in ("", "you", "thank you", "thanks for watching"):
             return ""
         return text
+
+
+_GROQ_STT_BLOCKED_UNTIL: float = 0.0
+_GROQ_STT_KEY: str = ""
+
+
+def is_groq_stt_available(api_key: str) -> bool:
+    return bool(api_key) and not (api_key == _GROQ_STT_KEY and time.monotonic() < _GROQ_STT_BLOCKED_UNTIL)
+
+
+def transcribe_groq_whisper(
+    wav_bytes: bytes,
+    api_key: str,
+    lang_mode: str = "hinglish",
+    timeout: float = 8.0,
+) -> str:
+    """Ultra-fast cloud STT via Groq Whisper Turbo (~150-300ms, 0 MB local RAM)."""
+    global _GROQ_STT_BLOCKED_UNTIL, _GROQ_STT_KEY
+    if not is_groq_stt_available(api_key) or not wav_bytes:
+        return ""
+    from .providers import _http_post
+
+    mode = (lang_mode or "hinglish").lower()
+    data: dict[str, str] = {
+        "model": "whisper-large-v3-turbo",
+        "response_format": "json",
+        "temperature": "0",
+    }
+    if mode == "hindi":
+        data["language"] = "hi"
+        data["prompt"] = HINDI_PROMPT
+    elif mode == "english":
+        data["language"] = "en"
+        data["prompt"] = ENGLISH_PROMPT
+    else:
+        data["prompt"] = HINGLISH_PROMPT
+
+    resp = _http_post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "AnuDesktop/2.0"},
+        files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+        data=data,
+        timeout=timeout,
+    )
+    if resp.status_code in (401, 403):
+        _GROQ_STT_KEY = api_key
+        _GROQ_STT_BLOCKED_UNTIL = time.monotonic() + 1800.0
+        return ""
+    if not resp.ok:
+        return ""
+    txt = str(resp.json().get("text") or "").strip()
+    if txt.lower().strip(" .!?,") in ("", "you", "thank you", "thanks for watching"):
+        return ""
+    return txt
+
+
+def transcribe_gemini_rest(
+    wav_bytes: bytes,
+    api_key: str,
+    model: str = "gemini-3.5-transcribe",
+    lang_mode: str = "hinglish",
+    partial: bool = False,
+    timeout: float = 10.0,
+) -> str:
+    """Fast direct REST audio transcription via Gemini without importing google-genai."""
+    if not api_key or not wav_bytes:
+        return ""
+    import base64
+    from .providers import _http_post
+
+    mode = (lang_mode or "hinglish").lower()
+    if mode == "hindi":
+        lang_note = "Hindi (Devanagari script)"
+    elif mode == "english":
+        lang_note = "English"
+    else:
+        lang_note = "natural Hinglish in Roman Latin letters or English (NEVER use Devanagari script)"
+    if partial:
+        prompt_txt = (
+            f"Auto-detect the spoken language and transcribe this partial speech snippet in {lang_note}. "
+            "Output ONLY the spoken words, no quotes."
+        )
+        max_tok = 36
+    else:
+        prompt_txt = (
+            f"Transcribe ONLY clear human speech directed at the assistant in {lang_note}. "
+            "If there is silence, fan/room noise, breathing, coughing, clicks, background chatter, or no clear words, "
+            "reply EXACTLY: NO_SPEECH. Never guess or repeat previous requests."
+        )
+        max_tok = 64
+
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
+                {"text": prompt_txt},
+            ],
+        }],
+        "generationConfig": {"maxOutputTokens": max_tok, "temperature": 0.0},
+    }
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    primary = "gemini-transcribe-1" if mode == "english" else "gemini-3.5-transcribe"
+    candidates = [primary]
+    fallback_mdl = model or "gemini-3.5-flash-lite"
+    if fallback_mdl not in candidates:
+        candidates.append(fallback_mdl)
+    for candidate in candidates:
+        resp = _http_post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent",
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code in (400, 404, 429, 503) and candidate != candidates[-1]:
+            continue
+        if not resp.ok:
+            return ""
+        cands = resp.json().get("candidates") or []
+        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+        return "".join(p.get("text", "") for p in parts).strip().strip("\"'")
+    return ""
 
 
 def wait_for_wake(wake_word: str) -> None:

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import ctypes
 import queue
+import re
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
 
 from .command_router import CommandEngine, warm_local_app_index
-from .providers import FREE_PROVIDERS, make_provider
+from .providers import FREE_PROVIDERS, make_provider, supports_vision
 from .spotify_service import spotify_service
 from .telemetry import new_request_id, tracker
 
@@ -63,7 +64,13 @@ VOICE_PRESETS = [
 
 VOICE_PREVIEW_SAMPLE = "Hi Sahaj! Aaj main tumhari help karungi, smoothly English aur Hindi dono mein baat kar sakti hoon."
 
-MODEL_CHOICES = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
+MODEL_CHOICES = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+]
 WHISPER_CHOICES = ["tiny", "base", "small"]
 LANGUAGE_CHOICES = [
     ("Hinglish (Hindi + English)", "hinglish"),
@@ -165,6 +172,27 @@ def describe_tool_action(name: str, args: dict[str, Any] | None) -> tuple[str, s
     if name == "calculate":
         expr = str(a.get("expression", "")).strip()
         return f"Calculating {expr}...", f"Calculating {expr}..."
+    if name == "gmail_list_emails":
+        return "Checking Gmail...", "Checking Gmail inbox..."
+    if name == "gmail_read_email":
+        return "Reading email...", "Reading Gmail message..."
+    if name == "email_draft":
+        return "Drafting email...", "Drafting email..."
+    if name == "email_send":
+        return "Sending email...", f"Sending email to {a.get('to', '')}..."
+    if name == "calendar_list_events":
+        return "Checking Calendar...", "Checking Google Calendar & reminders..."
+    if name == "calendar_create_event":
+        return "Adding event...", f"Creating Calendar event: {a.get('title', '')}..."
+    if name == "drive_search_files":
+        return "Searching Drive...", f"Searching Google Drive for {a.get('query', 'files')}..."
+    if name == "drive_open_file":
+        return "Opening Drive file...", f"Opening '{a.get('query', 'file')}' from Drive..."
+    if name in ("todo_list_tasks", "todo_add_task", "todo_complete_task", "todo_open_app"):
+        return "Microsoft To Do...", f"Updating Microsoft To Do..."
+    if name == "integration_open_window":
+        svc = str(a.get("service", "integration")).strip()
+        return f"Opening {svc} window...", f"Opening {svc} in a separate window..."
     return f"Running {name}...", f"Working on {name.replace('_', ' ')}..."
 
 
@@ -226,6 +254,13 @@ _SILENT_ACTION_INTENTS = frozenset({
     "sleep_pc", "lock_pc", "shutdown_pc", "camera_photo", "youtube_subscribe",
 })
 
+_RE_SCREEN_SCAN_TRIGGER = re.compile(
+    r"\b(?:see|look(?:\s+at)?|watch|check|inspect|read|scan|dekho|dekh)\s+(?:the\s+|my\s+)?screen\b"
+    r"|\b(?:on|from)\s+(?:the\s+|my\s+)?(?:screen|feed)\b"
+    r"|\bscreenshot\b",
+    re.I,
+)
+
 
 class AgentController:
     """Owns all background execution and emits UI events onto `events` queue."""
@@ -248,20 +283,27 @@ class AgentController:
         self.hands_free = False
         self.listening_once = False
         self.mic_muted = False
-        self.wake_word_enabled = True
+        self.wake_word_enabled = False
         self.music_playing = False
-        self.voice_out = True
+        self.voice_out = False
         self.barge_in = False
         self.noise_cancellation = True
+        self.see_screen_enabled = True
         self.share_button_names = True
         self.auto_approve = True
         self.auto_memory = True
         self.language = "hinglish"
-        self.whisper_model = "base"
+        self.whisper_model = "tiny"
         self.tts_voice = "en-IN-NeerjaExpressiveNeural"
         self.tts_speed = 1.1
         self.tts_pitch_hz = 2
         self.tts_volume = 100
+        self.live_session = None
+        self.live_active = False
+        self.live_model = (getattr(settings, "live_model", "gemini-4-live") if settings else "gemini-4-live") or "gemini-4-live"
+        self.live_voice = (getattr(settings, "live_voice", "Aoede") if settings else "Aoede") or "Aoede"
+        self.live_mode_default = bool(getattr(settings, "live_mode", False)) if settings else False
+        self.live_volume = 100
         self.mic_device: int | None = None
         self.mic_status: str = "unknown"  # "unknown" | "granted" | "denied" | "unavailable"
         self.mic_detail: str = ""
@@ -270,7 +312,7 @@ class AgentController:
         self._partial_latest: bytes | None = None
         self._partial_busy = False
         self._partial_gen = 0
-        self.opacity = 0.94
+        self.opacity = 0.85
         self.always_on_top = True
         self.position = "top"
         self.accent_theme = "blue"
@@ -279,6 +321,7 @@ class AgentController:
         self.auto_fallback = True
         self.autostart = False
         self.last_prompt = ""
+        self.user_name = "Sahaj"
         self._gemini_client = None
         self._provider_cache: dict[str, Any] = {}
         self.engine = CommandEngine(default_browser="brave")
@@ -294,6 +337,9 @@ class AgentController:
         self._email_agent = None
         self._current_email_draft = None
         self.computer_use = None
+        self._integrations = None
+        self._recent_launch_lock = threading.Lock()
+        self._recent_launch_cmds: dict[str, float] = {}
 
     def get_computer_use(self):
         if self.computer_use is None:
@@ -303,6 +349,70 @@ class AgentController:
                 on_state_change=lambda st: self._emit("screen_activity", st.cursor_active, st.current_step),
             )
         return self.computer_use
+
+    def get_integrations_manager(self):
+        if self._integrations is None:
+            from .integrations import IntegrationsManager
+            d_dir = self.settings.data_dir if self.settings else Path("data")
+            self._integrations = IntegrationsManager(d_dir)
+        return self._integrations
+
+    def get_integration_status(self) -> dict[str, dict[str, Any]]:
+        return self.get_integrations_manager().status_summary()
+
+    def get_history_entries(self, limit: int = 80) -> list[dict[str, Any]]:
+        if self.mem is None:
+            return []
+        try:
+            return self.mem.history_entries(limit=limit)
+        except Exception:
+            return []
+
+    def _log_turn_activity(
+        self,
+        user_msg: str,
+        actions: list[str] | None = None,
+        reply_msg: str = "",
+        status: str = "completed",
+        provider: str = "",
+    ) -> None:
+        if self.mem is None or not user_msg:
+            return
+        try:
+            self.mem.log_activity(user_msg, actions=actions, reply_msg=reply_msg, status=status, provider=provider)
+        except Exception:
+            pass
+
+    def open_integration_window(self, service: str, new_window: bool = True) -> dict[str, Any]:
+        pref = getattr(self.settings, "default_browser", "brave") if self.settings else "brave"
+        res = self.get_integrations_manager().open_in_window(service, browser=pref, new_window=new_window)
+        if res.get("ok"):
+            self._log_turn_activity(
+                f"Open {res.get('label', service)} window",
+                actions=[f"Opened {res.get('label', service)} ({res.get('window', '')})"],
+                reply_msg=f"Opened {res.get('label', service)}.",
+                status="completed",
+                provider="integrations",
+            )
+        return res
+
+    def disconnect_integration(self, service: str) -> bool:
+        ok = self.get_integrations_manager().disconnect(service)
+        self._emit("integrations_updated")
+        return ok
+
+    def connect_integration_async(self, service: str) -> None:
+        def _bg():
+            mgr = self.get_integrations_manager()
+            if service == "ms_todo":
+                r = mgr.connect_microsoft_todo()
+            elif service == "google_all":
+                r = mgr.connect_google_services(["gmail", "gcalendar", "gdrive"])
+            else:
+                r = mgr.connect_google_services([service])
+            self._emit("integrations_updated")
+            self._emit("integration_auth_status", bool(r.get("ok")), str(r.get("message") or r.get("error") or ""))
+        threading.Thread(target=_bg, daemon=True, name="anu-oauth").start()
 
     def get_email_agent(self):
         if self._email_agent is None:
@@ -327,13 +437,16 @@ class AgentController:
             from .context import Context
             from .scheduler import ReminderScheduler
             from .agent import Agent
-            from .voice import Speaker
             from .music_service import music_service
-            from .startup import is_autostart_enabled
+            from .startup import is_autostart_enabled, trim_working_set
 
             self.autostart = is_autostart_enabled()
             music_service.set_state_callback(
-                lambda title, artist, playing: self._emit("music", title, artist, playing)
+                lambda title, artist, playing: (
+                    self._emit("live_status", f"Playing {title}...", self._format_done_caption(f"Playing '{title}' on YouTube."))
+                    if self.live_active
+                    else self._emit("music", title, artist, playing)
+                )
             )
 
             if self.settings is None:
@@ -341,50 +454,43 @@ class AgentController:
             mem = Memory(self.settings.db_path)
             self._seed_projects(mem)
             self.mem = mem
+            try:
+                import yaml
+                prof_p = self.settings.config_dir / "profile.yaml"
+                if prof_p.exists():
+                    prof = yaml.safe_load(prof_p.read_text(encoding="utf-8")) or {}
+                    self.user_name = str(prof.get("name") or "Sahaj").strip()
+            except Exception:
+                pass
 
-            # Load persisted preferences
+            # Load persisted preferences (captions-only, low-RAM fast profile)
             self.auto_approve = (mem.get_meta("approvals") or self.settings.approvals) == "off"
             self.auto_memory = mem.engine.is_auto_memory_enabled() if hasattr(mem, "engine") else True
             self.language = (mem.get_meta("language") or getattr(self.settings, "language", "hinglish")).lower()
             if self.language not in ("english", "hinglish", "hindi"):
                 self.language = "hinglish"
             self.settings.language = self.language
-            self.whisper_model = mem.get_meta("whisper_model") or self.settings.whisper_model
+            self.whisper_model = mem.get_meta("whisper_model") or "tiny"
             if self.whisper_model not in WHISPER_CHOICES:
-                self.whisper_model = "base"
-            self.tts_voice = mem.get_meta("tts_voice") or self.settings.tts_voice
-            saved_spd = mem.get_meta("tts_speed")
-            if saved_spd:
-                try:
-                    self.tts_speed = float(saved_spd)
-                except ValueError:
-                    self.tts_speed = 1.1
-            else:
-                self.tts_speed = 1.1
-            saved_pitch = mem.get_meta("tts_pitch_hz")
-            if saved_pitch is not None:
-                try:
-                    self.tts_pitch_hz = max(-16, min(16, int(saved_pitch)))
-                except ValueError:
-                    self.tts_pitch_hz = 2
-            saved_vol = mem.get_meta("tts_volume")
-            if saved_vol is not None:
-                try:
-                    self.tts_volume = max(0, min(100, int(saved_vol)))
-                except ValueError:
-                    self.tts_volume = 100
-            self.barge_in = (mem.get_meta("barge_in") == "1") if mem.get_meta("barge_in") is not None else self.settings.barge_in
+                self.whisper_model = "tiny"
             self.noise_cancellation = (mem.get_meta("noise_cancellation") != "0")
+            self.see_screen_enabled = (mem.get_meta("see_screen") != "0")
             self.share_button_names = (mem.get_meta("share_button_names") != "0")
             self.engine.share_button_names = self.share_button_names
-            self.voice_out = (mem.get_meta("voice_out") != "0")
-            self.wake_word_enabled = (mem.get_meta("wake_word") != "0")
-            self.hands_free = (mem.get_meta("hands_free") == "1")
+            # Voice-to-voice output is removed: answers appear directly in captions.
+            self.voice_out = False
+            self.speaker = None
+            self.wake_word_enabled = False
+            self.hands_free = False
+            self.live_model = mem.get_meta("live_model") or getattr(self.settings, "live_model", "gemini-4-live") or "gemini-4-live"
+            self.live_voice = mem.get_meta("live_voice") or getattr(self.settings, "live_voice", "Aoede") or "Aoede"
+            self.live_mode_default = (mem.get_meta("live_mode") == "1") if mem.get_meta("live_mode") is not None else bool(getattr(self.settings, "live_mode", False))
+            lv_raw = mem.get_meta("live_volume")
+            if lv_raw and lv_raw.isdigit():
+                self.live_volume = max(0, min(100, int(lv_raw)))
             saved_model = mem.get_meta("gemini_model")
-            if saved_model in MODEL_CHOICES:
+            if saved_model:
                 self.settings.gemini_model = saved_model
-            elif self.settings.gemini_model not in MODEL_CHOICES:
-                self.settings.gemini_model = MODEL_CHOICES[0]
             self.always_on_top = (mem.get_meta("always_on_top") != "0")
             self.auto_fallback = (mem.get_meta("auto_fallback") != "0")
             saved_prov = (mem.get_meta("provider") or self.settings.provider or "gemini").lower()
@@ -399,7 +505,7 @@ class AgentController:
             op = mem.get_meta("opacity")
             if op:
                 try:
-                    self.opacity = max(0.75, min(1.0, float(op)))
+                    self.opacity = max(0.20, min(1.0, float(op)))
                 except ValueError:
                     pass
             md = mem.get_meta("mic_device")
@@ -414,27 +520,6 @@ class AgentController:
                 notify=lambda m: self._emit("reminder", m),
             )
             self._emit("prefs")
-
-            try:
-                pitch = pitch_hz_to_edge(self.tts_pitch_hz)
-                rate = speed_to_edge_rate(self.tts_speed)
-                self.speaker = Speaker(
-                    self.tts_voice,
-                    pitch=pitch,
-                    rate=rate,
-                    volume=self.tts_volume / 100.0,
-                    gemini_api_key=self.settings.gemini_api_key,
-                    on_chunk=lambda txt, dur: self._emit("speak_chunk", txt, dur),
-                )
-            except Exception:
-                self.speaker = None
-
-            if self.settings.gemini_api_key:
-                try:
-                    from google import genai
-                    self._gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
-                except Exception:
-                    self._gemini_client = None
 
             self.agent = Agent(self.ctx, provider=make_provider(self.settings, self.active_provider))
             self.sched = ReminderScheduler(mem, lambda m: self._emit("reminder", m))
@@ -451,24 +536,38 @@ class AgentController:
             self._emit("init_error", str(e))
             return
 
-        # Pre-warm local app index for <50ms app launching, then check mic permission.
+        # Pre-warm local app index for <50ms app launching, check mic, and pre-warm Gemini TLS.
         warm_local_app_index()
+        if self.settings and self.settings.gemini_api_key:
+            threading.Thread(target=self._prewarm_http, daemon=True, name="anu-tls-prewarm").start()
         from .voice import check_mic_permission
         self.mic_status, self.mic_detail = check_mic_permission(self.mic_device)
         self._emit("mic_permission", self.mic_status, self.mic_detail)
         if self.mic_status == "granted":
-            self._emit("mic_ready", "gemini-live-audio")
-            threading.Thread(
-                target=self.ensure_listener,
-                kwargs={"silent": True},
-                daemon=True,
-                name="anu-whisper-preload",
-            ).start()
-            if self.hands_free:
-                self._hf_stop.clear()
-                threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
-            elif self.wake_word_enabled:
-                self._start_wake_listener()
+            self._emit("mic_ready", "cloud-stt")
+        trim_working_set()
+
+    def _prewarm_http(self) -> None:
+        try:
+            from .providers import _get_http_session
+            sess = _get_http_session()
+            if self.settings and self.settings.gemini_api_key:
+                sess.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": self.settings.gemini_api_key},
+                    timeout=4,
+                )
+        except Exception:
+            pass
+
+    def _format_done_caption(self, msg: str) -> str:
+        s = (msg or "").strip()
+        if not s:
+            return f"Done {self.user_name}." if self.user_name else "Done."
+        if not self.user_name or s.lower().startswith(("done", "here", "sorry", "error", "cancelled")):
+            return s
+        body = s[0].lower() + s[1:] if len(s) > 1 and not s[:2].isupper() else s
+        return f"Done {self.user_name}, {body}"
 
     def _seed_projects(self, mem) -> None:
         if mem.get_meta("seeded"):
@@ -513,8 +612,8 @@ class AgentController:
                 return False
 
     def speak(self, text: str) -> None:
-        if self.voice_out and self.speaker and text.strip():
-            self.speaker.say(text)
+        # Voice-to-voice output removed: answers are rendered directly in captions.
+        return
 
     def preview_voice(self, voice_id: str | None = None, text: str | None = None) -> None:
         if not self.speaker:
@@ -543,6 +642,14 @@ class AgentController:
         if target == self.mic_muted:
             return self.mic_muted
         self.mic_muted = target
+        if self.live_session is not None and self.live_active:
+            try:
+                self.live_session.set_muted(self.mic_muted)
+            except Exception:
+                pass
+            self._emit("mute_state", self.mic_muted)
+            self._emit("live_status", "Mic Muted" if self.mic_muted else f"Live · {self.live_model}", "")
+            return self.mic_muted
         if self.mic_muted:
             self.listening_once = False
             self._hf_stop.set()
@@ -563,7 +670,105 @@ class AgentController:
                 self._start_wake_listener()
         return self.mic_muted
 
+    def start_live_voice(self) -> None:
+        """Start bidirectional Gemini Live voice-to-voice conversation."""
+        if self.live_active and self.live_session is not None:
+            return
+        gem_key = (self.settings.gemini_api_key if self.settings else "") or ""
+        if not gem_key:
+            self._emit("error", "Add a Gemini API key in Settings for Gemini Live.")
+            return
+        if self.mic_status != "granted":
+            status, detail = self.refresh_mic_permission()
+            if status != "granted":
+                self._emit("error", detail)
+                return
+
+        self._cancel_ev.set()
+        self._hf_stop.set()
+        self._wake_stop.set()
+        self.listening_once = False
+        self.hands_free = False
+        self.busy = False
+        if self.speaker:
+            self.speaker.interrupt()
+
+        from .gemini_live import GeminiLiveSession
+
+        sess = GeminiLiveSession(
+            api_key=gem_key,
+            ctx=self.ctx,
+            model=self.live_model,
+            voice=self.live_voice,
+            volume=self.live_volume / 100.0,
+            barge_in=True,
+            see_screen=self.see_screen_enabled,
+            mic_device=self.mic_device,
+            on_event=self._on_live_event,
+        )
+        sess.mic_muted = self.mic_muted
+        self.live_session = sess
+        self.live_active = True
+        self._emit("state", "live", f"Connecting · {self.live_model}...")
+        sess.start()
+
+    def stop_live_voice(self, silent: bool = False) -> None:
+        """Stop an active Gemini Live voice-to-voice session."""
+        was_active = self.live_active or self.live_session is not None
+        self.live_active = False
+        sess = self.live_session
+        self.live_session = None
+        if sess is not None:
+            try:
+                sess.stop()
+            except Exception:
+                pass
+        if was_active and not silent and not self._closing:
+            self._emit("state", "idle", "")
+
+    def toggle_live_voice(self, force: bool | None = None) -> None:
+        target = (not self.live_active) if force is None else bool(force)
+        if target:
+            self.start_live_voice()
+        else:
+            self.stop_live_voice()
+
+    def send_live_text(self, text: str) -> bool:
+        if self.live_active and self.live_session is not None:
+            self.live_session.send_text(text)
+            return True
+        return False
+
+    def _on_live_event(self, kind: str, *payload) -> None:
+        if self._closing:
+            return
+        if kind == "live_connected":
+            mdl = payload[0] if payload else self.live_model
+            self._emit("live_status", f"Live · {mdl}", "Speak naturally...")
+            return
+        if kind == "live_status":
+            self._emit("live_status", payload[0] if payload else "", payload[1] if len(payload) > 1 else "")
+            return
+        if kind == "live_error":
+            self.live_active = False
+            self.live_session = None
+            self._emit("error", payload[0] if payload else "Gemini Live failed.")
+            return
+        if kind == "live_ended":
+            if self.live_active:
+                self.live_active = False
+                self.live_session = None
+                self._emit("state", "idle", "")
+            return
+        self._emit(kind, *payload)
+
     def listen_once(self) -> None:
+        if self.live_active:
+            self.stop_live_voice()
+            return
+        if self.live_mode_default and self.settings and self.settings.gemini_api_key:
+            self.start_live_voice()
+            return
         if self.mic_muted:
             self._emit("caption", "Mic is muted (press Ctrl+Space+M to unmute).")
             return
@@ -583,10 +788,11 @@ class AgentController:
             self.listening_once = False
             self._emit("state", "idle", "")
             return
-        status, detail = self.refresh_mic_permission()
-        if status != "granted":
-            self._emit("error", detail)
-            return
+        if self.mic_status != "granted":
+            status, detail = self.refresh_mic_permission()
+            if status != "granted":
+                self._emit("error", detail)
+                return
         # Stop wake-word listener immediately so it releases the mic without 2-4s lock contention.
         self._wake_stop.set()
         self.listening_once = True
@@ -617,7 +823,7 @@ class AgentController:
         threading.Thread(target=self._partial_worker, args=(gen,), daemon=True, name="anu-stt-partial").start()
 
     def _partial_worker(self, start_gen: int) -> None:
-        from google.genai import types
+        from .voice import transcribe_gemini_rest, transcribe_groq_whisper
         while True:
             with self._partial_lock:
                 wav = self._partial_latest
@@ -631,28 +837,18 @@ class AgentController:
                     start_gen = gen
             try:
                 txt = ""
-                if self.listener is not None:
+                groq_key = self.settings.groq_api_key if self.settings else ""
+                gem_key = self.settings.gemini_api_key if self.settings else ""
+                if groq_key:
+                    txt = transcribe_groq_whisper(wav, groq_key, lang_mode=self.language, timeout=4.0)
+                elif self.listener is not None:
                     import io, wave, numpy as np
                     with wave.open(io.BytesIO(wav), "rb") as wf:
                         pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype("float32") / 32767.0
                     txt = self.listener.transcribe(pcm, lang_mode=self.language)
-                else:
-                    gc_client = self._gemini_client or (getattr(self.agent.provider, "client", None) if self.agent else None)
-                    if gc_client is not None:
-                        lang_note = (
-                            "Hindi (Devanagari script)" if self.language == "hindi"
-                            else ("English" if self.language == "english" else "the exact language spoken (auto-detect Hindi, English, Hinglish, etc.)")
-                        )
-                        mdl = (self.settings.gemini_model if self.settings else "") or "gemini-2.5-flash"
-                        r = gc_client.models.generate_content(
-                            model=mdl,
-                            contents=[types.Content(role="user", parts=[
-                                types.Part.from_bytes(data=wav, mime_type="audio/wav"),
-                                types.Part(text=f"Auto-detect the spoken language and transcribe this partial speech snippet in {lang_note}. Output ONLY the spoken words, no quotes."),
-                            ])],
-                            config=types.GenerateContentConfig(max_output_tokens=36),
-                        )
-                        txt = (r.text or "").strip().strip('"\'')
+                elif gem_key:
+                    mdl = (self.settings.gemini_model if self.settings else "") or "gemini-3.5-flash-lite"
+                    txt = transcribe_gemini_rest(wav, gem_key, model=mdl, lang_mode=self.language, partial=True, timeout=5.0)
                 if self._is_silence_or_noise_transcript(txt):
                     continue
                 if txt and gen == self._partial_gen and (self.listening_once or self.hands_free) and not self._closing:
@@ -667,6 +863,8 @@ class AgentController:
             return True
         if s in (
             "no_speech", "no speech", "silence", "none", "n/a", "inaudible",
+            "<noise>", "[noise]", "(noise)", "<silence>", "[silence]", "(silence)",
+            "<inaudible>", "[inaudible]", "(inaudible)",
             "uh", "um", "hmm", "hm", "ah", "oh", "eh", "shh", "you",
             "thank you", "thanks for watching", "subtitle", "music", "applause",
             "background noise", "static", "breathing", "cough",
@@ -677,29 +875,42 @@ class AgentController:
         return False
 
     def _transcribe_final_audio(self, wav_bytes: bytes) -> str:
-        # Prefer local Whisper when already loaded: fast (~200ms), reliable, never returns None on API rate limits.
-        if self.listener is not None:
+        from .voice import is_groq_stt_available, transcribe_gemini_rest, transcribe_groq_whisper
+
+        # 1. Fastest cloud STT (0 MB local model RAM, ~150-300ms): Groq Whisper Turbo (skipped if blocked/403)
+        groq_key = self.settings.groq_api_key if self.settings else ""
+        if is_groq_stt_available(groq_key):
             try:
-                import io, wave, numpy as np
-                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                    pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype("float32") / 32767.0
                 with tracker.measure("asr.final"):
-                    txt = self.listener.transcribe(pcm, lang_mode=self.language)
+                    txt = transcribe_groq_whisper(wav_bytes, groq_key, lang_mode=self.language)
                 if not self._is_silence_or_noise_transcript(txt):
                     return txt
             except Exception:
                 pass
 
-        from google.genai import types
+        # 2. Direct Gemini Transcribe REST STT (~635ms warm, 0 MB extra RAM)
+        gem_key = self.settings.gemini_api_key if self.settings else ""
+        if gem_key:
+            try:
+                mdl = (self.settings.gemini_model if self.settings else "") or "gemini-3.5-flash-lite"
+                with tracker.measure("asr.final"):
+                    txt = transcribe_gemini_rest(wav_bytes, gem_key, model=mdl, lang_mode=self.language, partial=False)
+                if not self._is_silence_or_noise_transcript(txt):
+                    return txt
+            except Exception:
+                pass
+
+        # 3. Injected Gemini SDK client (if passed in tests)
         gc_client = self._gemini_client or (getattr(self.agent.provider, "client", None) if self.agent else None)
         if gc_client is not None:
             try:
+                from google.genai import types
                 lang_note = (
                     "Hindi (Devanagari script)" if self.language == "hindi"
                     else ("English" if self.language == "english" else "the exact language spoken (auto-detect Hindi, English, Hinglish, etc.)")
                 )
                 with tracker.measure("asr.final"):
-                    mdl = (self.settings.gemini_model if self.settings else "") or "gemini-2.5-flash"
+                    mdl = (self.settings.gemini_model if self.settings else "") or "gemini-3.5-flash-lite"
                     r = gc_client.models.generate_content(
                         model=mdl,
                         contents=[types.Content(role="user", parts=[
@@ -718,16 +929,18 @@ class AgentController:
             except Exception:
                 pass
 
-        # Local Whisper fallback if Gemini STT is unavailable, offline, returned empty/None, or rate-limited
-        if self.listener is None and self.ensure_listener(silent=True) and self.listener is not None:
-            try:
-                import io, wave, numpy as np
-                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                    pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype("float32") / 32767.0
-                txt = self.listener.transcribe(pcm, lang_mode=self.language)
-                return "" if self._is_silence_or_noise_transcript(txt) else txt
-            except Exception:
-                return ""
+        # 4. Lazy local Whisper fallback ONLY when cloud STT is unavailable/offline
+        if self.listener is not None or self.ensure_listener(silent=True):
+            if self.listener is not None:
+                try:
+                    import io, wave, numpy as np
+                    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype("float32") / 32767.0
+                    with tracker.measure("asr.final"):
+                        txt = self.listener.transcribe(pcm, lang_mode=self.language)
+                    return "" if self._is_silence_or_noise_transcript(txt) else txt
+                except Exception:
+                    return ""
         return ""
 
     def _handle_recorded_utterance(self, wav_bytes: bytes, target: BrowserTarget | None,
@@ -744,6 +957,8 @@ class AgentController:
             if not is_hands_free:
                 self._emit("state", "idle", "")
             return
+        # Show Thinking UI immediately as recording finishes (0 ms dead air while STT runs!)
+        self._emit("state", "understanding", "Thinking...")
         transcript = self._transcribe_final_audio(wav_bytes)
         if self._hf_stop.is_set() or self._closing:
             if done_ev:
@@ -766,23 +981,24 @@ class AgentController:
             self._emit("state", "idle", "")
 
     def _single_listen_worker(self) -> None:
-        from .voice import audio_to_wav_bytes, play_chime, record_utterance
+        from .voice import audio_to_wav_bytes, is_groq_stt_available, play_chime, record_utterance
         self._snapshot_target()
         with self._partial_lock:
             self._partial_gen += 1
             self._partial_latest = None
         threading.Thread(target=play_chime, args=("start",), daemon=True).start()
         try:
+            groq_ok = bool(self.settings and is_groq_stt_available(self.settings.groq_api_key))
             with self._mic_lock:
                 audio = record_utterance(
                     wait_start=7.5,
-                    silence=0.36,
+                    silence=0.28,
                     max_seconds=22.0,
                     stop_ev=self._hf_stop,
                     on_level=lambda r: self._emit("level", r),
                     on_speech_start=self._on_speech_onset,
-                    on_partial_audio=self._submit_partial_audio,
-                    partial_interval=0.32,
+                    on_partial_audio=self._submit_partial_audio if groq_ok else None,
+                    partial_interval=0.50,
                     device=self.mic_device,
                     noise_cancel=self.noise_cancellation,
                 )
@@ -833,11 +1049,12 @@ class AgentController:
         threading.Thread(target=self._hands_free_worker, daemon=True, name="anu-handsfree").start()
 
     def _hands_free_worker(self) -> None:
-        from .voice import audio_to_wav_bytes, play_chime, record_utterance
+        from .voice import audio_to_wav_bytes, is_groq_stt_available, play_chime, record_utterance
 
         threading.Thread(target=play_chime, args=("start",), daemon=True).start()
 
         shown_listening = True
+        had_completed = False
         err_streak = 0
         while self.hands_free and not self._hf_stop.is_set() and not self._closing:
             if self.mic_muted or self.busy or (self.speaker and self.speaker.is_speaking()):
@@ -845,19 +1062,20 @@ class AgentController:
                 self._hf_stop.wait(0.10)
                 continue
             if not shown_listening:
-                self._emit("state", "listening", "")
+                self._emit("state", "listening", "__keep__" if had_completed else "")
                 shown_listening = True
             try:
+                groq_ok = bool(self.settings and is_groq_stt_available(self.settings.groq_api_key))
                 with self._mic_lock:
                     audio = record_utterance(
                         wait_start=4.0,
-                        silence=0.36,
+                        silence=0.28,
                         max_seconds=22.0,
                         stop_ev=self._hf_stop,
                         on_level=lambda r: self._emit("level", r),
                         on_speech_start=self._on_speech_onset,
-                        on_partial_audio=self._submit_partial_audio,
-                        partial_interval=0.32,
+                        on_partial_audio=self._submit_partial_audio if groq_ok else None,
+                        partial_interval=0.50,
                         device=self.mic_device,
                         noise_cancel=self.noise_cancellation,
                     )
@@ -878,7 +1096,7 @@ class AgentController:
                 if self.mem:
                     self.mem.set_meta("hands_free", "0")
                 self._emit("prefs")
-                self._emit("state", "idle", "")
+                self._emit("state", "idle", "__keep__" if had_completed else "")
                 if self.wake_word_enabled and not self._closing and self.mic_status == "granted":
                     self._start_wake_listener()
                 break
@@ -888,6 +1106,7 @@ class AgentController:
             done_ev = threading.Event()
             self._handle_recorded_utterance(wav_bytes, target=self._captured_target, done_ev=done_ev, is_hands_free=True)
             done_ev.wait()
+            had_completed = True
             if self.speaker:
                 self.speaker.wait()
 
@@ -907,16 +1126,9 @@ class AgentController:
                     self._emit("mic_test", "No speech detected (check mic volume/mute).")
                     return
                 wav_bytes = audio_to_wav_bytes(audio)
-                if self.agent and hasattr(self.agent.provider, "client"):
-                    from google.genai import types
-                    r = self.agent.provider.client.models.generate_content(
-                        model=self.agent.provider.model,
-                        contents=[types.Content(role="user", parts=[
-                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                            types.Part(text="Transcribe what was said in one short line."),
-                        ])],
-                    )
-                    self._emit("mic_test", f"Heard: {(r.text or '').strip()!r}")
+                txt = self._transcribe_final_audio(wav_bytes)
+                if txt:
+                    self._emit("mic_test", f"Heard: {txt!r}")
                 else:
                     self._emit("mic_test", f"Mic OK! Captured {len(wav_bytes)} bytes.")
             except Exception as e:
@@ -1015,20 +1227,16 @@ class AgentController:
                     if len(cmd) >= 4:
                         play_chime("start")
                         self._emit("state", "listening", f"Heard: {cmd}")
-                        self._wake_stop.wait(0.18)
+                        self._wake_stop.wait(0.85)
                         self.submit_prompt(cmd)
             except Exception:
                 self._wake_stop.wait(0.8)
 
-    def _run_agent_audio(self, seq: int, wav_bytes: bytes, done_ev: threading.Event | None) -> None:
-        from .voice import BargeIn, SentenceChunker
-
-        chunker = SentenceChunker(self.speak) if (self.voice_out and self.speaker) else None
-        barge = BargeIn(self.speaker) if (self.voice_out and self.speaker and self.barge_in) else None
-        if barge:
-            barge.start()
+    def _run_agent_audio(self, seq: int, wav_bytes: bytes, done_ev: threading.Event | None,
+                         tried_providers: set[str] | None = None) -> None:
         used_media = False
         live_buf = ""
+        tool_actions: list[str] = []
         try:
             def on_delta(d: str) -> None:
                 nonlocal live_buf
@@ -1040,8 +1248,6 @@ class AgentController:
                 clean = _clean_caption_text(live_buf)
                 if clean:
                     self._emit("live_caption", clean)
-                if chunker:
-                    chunker.feed(d)
 
             def on_tool(name: str, args: dict) -> None:
                 nonlocal used_media
@@ -1049,19 +1255,20 @@ class AgentController:
                     return
                 if name == "media_control":
                     used_media = True
+                self._emit_tool_scan_events(name, args)
                 action, caption = describe_tool_action(name, args)
+                tool_actions.append(action.rstrip("."))
                 self._emit("working", action, caption)
 
-            reply = self.agent.chat_audio(wav_bytes, mime_type="audio/wav", on_text=on_delta, on_tool=on_tool)
+            reply = self.agent.chat_audio(wav_bytes, mime_type="audio/wav", on_text=on_delta, on_tool=on_tool, cancel_ev=self._cancel_ev)
             if seq != self._turn_seq or self._cancel_ev.is_set():
                 return
             if not reply or reply.strip() == "NO_SPEECH":
                 if not self.hands_free:
                     self._emit("state", "idle", "")
                 return
-            if chunker:
-                chunker.flush()
             full_clean = _clean_caption_text(reply)
+            self._log_turn_activity("[voice message]", actions=tool_actions, reply_msg=full_clean, status="completed", provider=self.active_provider)
             if used_media:
                 info = detect_media_window() or ("Playing Media", "Media Control")
                 self.music_playing = True
@@ -1070,20 +1277,20 @@ class AgentController:
                 self._emit("completed", full_clean or "Your request is completed.")
         except Exception as e:
             code = getattr(e, "code", None)
+            tried = set(tried_providers or ())
+            tried.add(self.active_provider)
             if self.auto_fallback and code in (429, 500, 502, 503, 404) and seq == self._turn_seq and not self._cancel_ev.is_set():
-                nxt = self._next_configured_provider()
+                nxt = self._next_configured_provider(exclude=tried)
                 if nxt:
                     self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
                     self.switch_provider(nxt)
-                    self._run_agent_audio(seq, wav_bytes, done_ev)
+                    self._run_agent_audio(seq, wav_bytes, done_ev, tried_providers=tried)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
                 from .memory import redact_secrets
                 msg = f"{type(e).__name__}: {redact_secrets(str(e))[:140]}"
                 self._emit("error", msg)
         finally:
-            if barge:
-                barge.stop()
             if seq == self._turn_seq:
                 self.busy = False
             if done_ev:
@@ -1120,6 +1327,16 @@ class AgentController:
 
             if len(cmds) == 1:
                 cmd = cmds[0]
+                if not followup and cmd.intent in ("open_app", "spotify_open", "web_search"):
+                    d_key = f"{cmd.intent}:{cmd.query.strip().lower()}:{(cmd.extra or {}).get('site', '')}"
+                    now_ts = time.monotonic()
+                    with self._recent_launch_lock:
+                        last_ts = self._recent_launch_cmds.get(d_key, 0.0)
+                        if (now_ts - last_ts) < 2.0:
+                            if done_ev:
+                                done_ev.set()
+                            return
+                        self._recent_launch_cmds[d_key] = now_ts
                 if cmd.intent == "shutdown_pc" and cmd.query != "6767":
                     self._pending_shutdown = True
                     msg = "Confirm shutdown: say or type 6767."
@@ -1127,6 +1344,11 @@ class AgentController:
                     self.speak(msg)
                     if done_ev:
                         done_ev.set()
+                    return
+                if cmd.intent == "gemini_live":
+                    if done_ev and not followup:
+                        done_ev.set()
+                    self.start_live_voice()
                     return
                 if cmd.intent in ("spotify_play", "spotify_open"):
                     if done_ev and not followup:
@@ -1145,7 +1367,11 @@ class AgentController:
                 self._turn_seq += 1
                 seq = self._turn_seq
                 self.busy = True
-                self._emit("state", "working", "__keep__" if preserve_caption else f"{cmd.intent.replace('_', ' ').title()}...")
+                if cmd.intent == "play_music":
+                    self._emit("working", "Opening YouTube...", f"Opening YouTube for '{cmd.query}'...")
+                else:
+                    step_label = f"{cmd.intent.replace('_', ' ').title()}..."
+                    self._emit("working", step_label, "__keep__" if preserve_caption else step_label)
                 threading.Thread(
                     target=self._run_deterministic, args=(seq, text, rid, cap_target, None if followup else done_ev, bool(followup)),
                     daemon=True, name="anu-cmd",
@@ -1182,7 +1408,7 @@ class AgentController:
         self._turn_seq += 1
         seq = self._turn_seq
         self.busy = True
-        self._emit("state", "understanding", "__keep__" if preserve_caption else "Understanding your request...")
+        self._emit("state", "understanding", "Thinking...")
         threading.Thread(target=self._run_agent, args=(seq, text, done_ev), daemon=True, name="anu-chat").start()
 
     def _run_spotify_async(self, intent: str, query: str, rid: str) -> None:
@@ -1190,9 +1416,8 @@ class AgentController:
             if intent == "spotify_open":
                 r = spotify_service.open_or_focus(req_id=rid, wait_for_window=False)
                 if r.get("ok"):
-                    msg = "Focused Spotify." if r.get("reused_window") else "Opened Spotify."
+                    msg = self._format_done_caption("Focused Spotify." if r.get("reused_window") else "Opened Spotify.")
                     self._emit("completed", msg)
-                    self.speak(msg)
                 else:
                     self._emit("error", r.get("error", "Could not open Spotify."))
                 return
@@ -1200,18 +1425,17 @@ class AgentController:
                 query,
                 req_id=rid,
                 default_browser="brave",
-                on_status=lambda m: self._emit("caption", m),
+                on_status=lambda m: self._emit("working", m, m),
             )
             if r.get("ok"):
                 title = r.get("title", query)
                 self.music_playing = True
-                self._emit("music", title, "Spotify", True)
-                self.speak(f"Playing {title} on Spotify.")
+                done_txt = self._format_done_caption(f"Playing '{title}' on Spotify.")
+                self._emit("music", title, "Spotify", True, done_txt)
             else:
                 msg = r.get("error", "Could not play on Spotify.")
                 if msg != "Cancelled.":
                     self._emit("error", msg)
-                    self.speak(msg)
         except Exception as e:
             from .memory import redact_secrets
             self._emit("error", f"Spotify error: {redact_secrets(str(e))[:100]}")
@@ -1247,10 +1471,23 @@ class AgentController:
                 return
             summary = " ".join(messages) if messages else "Done."
             if any_ok:
-                self._emit("completed", summary)
-                if not all(c.intent in _SILENT_ACTION_INTENTS for c in cmds):
-                    self.speak(summary)
+                done_msg = self._format_done_caption(summary)
+                self._log_turn_activity(
+                    " + ".join(c.raw or c.intent for c in cmds),
+                    actions=[f"{c.intent}: {c.query}".strip(": ") for c in cmds],
+                    reply_msg=done_msg,
+                    status="completed",
+                    provider="router",
+                )
+                self._emit("completed", done_msg)
             else:
+                self._log_turn_activity(
+                    " + ".join(c.raw or c.intent for c in cmds),
+                    actions=[c.intent for c in cmds],
+                    reply_msg=summary,
+                    status="error",
+                    provider="router",
+                )
                 self._emit("error", summary)
                 self.speak(summary)
         except Exception as e:
@@ -1266,12 +1503,21 @@ class AgentController:
     def _run_deterministic(self, seq: int, text: str, rid: str, target: BrowserTarget | None,
                            done_ev: threading.Event | None, has_followup: bool = False) -> None:
         try:
+            def _on_step(msg: str) -> None:
+                if not self._cancel_ev.is_set() and (has_followup or seq == self._turn_seq):
+                    self._emit("working", msg, msg)
+
             with tracker.measure("total.command_to_action", req_id=rid):
-                res = self.engine.try_execute(text, req_id=rid, target=target, cancel_ev=self._cancel_ev)
+                try:
+                    res = self.engine.try_execute(
+                        text, req_id=rid, target=target, cancel_ev=self._cancel_ev, on_status=_on_step
+                    )
+                except TypeError:
+                    res = self.engine.try_execute(text, req_id=rid, target=target, cancel_ev=self._cancel_ev)
             if self._cancel_ev.is_set() or (not has_followup and seq != self._turn_seq) or res is None:
                 return
-            if not res.ok and res.data.get("needs_vision") and self.agent is not None:
-                self._emit("state", "understanding", f"Looking for {text}...")
+            if not res.ok and res.data.get("needs_vision") and self.agent is not None and not has_followup:
+                self._emit("state", "understanding", "Looking at screen...")
                 self._run_agent(seq, text, done_ev)
                 return
             if res.kind == "mute_mic":
@@ -1288,6 +1534,9 @@ class AgentController:
                 msg = msg_map.get(lang, msg_map["hinglish"])
                 self._emit("completed", msg)
                 self.speak(msg)
+                return
+            if res.kind == "gemini_live":
+                self.start_live_voice()
                 return
             if res.kind == "memory":
                 self._handle_memory_command(res.intent, res.data)
@@ -1314,8 +1563,8 @@ class AgentController:
                 artist = res.data.get("channel", "Playing")
                 playing = not res.data.get("paused", False) and res.intent != "media_control" or (res.intent == "media_control" and not res.data.get("paused", True))
                 self.music_playing = bool(playing)
-                self._emit("music", title, artist, self.music_playing)
-                self.speak(res.message)
+                done_txt = self._format_done_caption(res.message or f"Playing '{title}' on YouTube.")
+                self._emit("music", title, artist, self.music_playing, done_txt)
                 return
             if res.kind == "whatsapp_confirm":
                 from .whatsapp_skill import WhatsAppSkill
@@ -1349,10 +1598,19 @@ class AgentController:
                 self._handle_email_command(res.kind, res.data or {})
                 return
             if res.ok:
-                self._emit("completed", res.message)
+                done_msg = self._format_done_caption(res.message)
+                self._log_turn_activity(
+                    text,
+                    actions=[f"{res.intent}: {res.query}".strip(": ")],
+                    reply_msg=done_msg,
+                    status="completed",
+                    provider="router",
+                )
+                self._emit("completed", done_msg)
                 if res.intent not in _SILENT_ACTION_INTENTS:
                     self.speak(res.message)
             else:
+                self._log_turn_activity(text, actions=[res.intent], reply_msg=res.message, status="error", provider="router")
                 self._emit("error", res.message)
                 self.speak(res.message)
         except Exception as e:
@@ -1465,10 +1723,10 @@ class AgentController:
             self._emit("completed", "Updated email draft.")
         elif kind == "email_read":
             if self._current_email_draft is None:
-                self.speak("No email draft is open right now.")
+                self._emit("caption", "No email draft is open right now.")
                 return
             d = self._current_email_draft
-            self.speak(f"Subject: {d.subject}. {d.body}")
+            self._emit("completed", f"Subject: {d.subject} — {d.body}")
         elif kind == "email_save_draft":
             if self._current_email_draft is None:
                 self._emit("error", "No email draft to save.")
@@ -1494,6 +1752,8 @@ class AgentController:
         self._cancel_ev.set()
         self._pending_shutdown = False
         self.listening_once = False
+        if self.live_active or self.live_session is not None:
+            self.stop_live_voice(silent=True)
         with self._partial_lock:
             self._partial_gen += 1
             self._partial_latest = None
@@ -1507,6 +1767,7 @@ class AgentController:
         self.busy = False
         self._turn_seq += 1
         self._emit("state", "idle", "")
+        self._emit("scan_screen", "stop", "")
         if self.wake_word_enabled and not self.hands_free and not self._closing and self.mic_status == "granted":
             self._start_wake_listener()
 
@@ -1520,15 +1781,61 @@ class AgentController:
         self._hf_stop.set()
         self.cancel()
 
-    def _run_agent(self, seq: int, text: str, done_ev: threading.Event | None) -> None:
-        from .voice import BargeIn, SentenceChunker
+    def _capture_screen_for_brain(self) -> list[tuple[bytes, str]]:
+        """Capture a crisp normalized-grid JPEG screenshot when the active model supports vision."""
+        if not self.see_screen_enabled or self.agent is None:
+            return []
+        prov = getattr(self.agent.provider, "name", self.active_provider)
+        model = getattr(self.agent.provider, "model", "") or (
+            self.settings.get_model(prov) if self.settings else ""
+        )
+        if not supports_vision(prov, model):
+            return []
+        try:
+            import io
+            import mss
+            from PIL import Image
+            from .tools import gui as _gui
 
-        chunker = SentenceChunker(self.speak) if (self.voice_out and self.speaker) else None
-        barge = BargeIn(self.speaker) if (self.voice_out and self.speaker and self.barge_in) else None
-        if barge:
-            barge.start()
+            _gui._ensure_dpi_aware()
+            with mss.MSS() as sct:
+                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                shot = sct.grab(mon)
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+            vx, vy = int(mon.get("left", 0)), int(mon.get("top", 0))
+            sw, sh = img.size
+            if img.width > 1280:
+                nh = max(1, int(round(img.height * 1280 / img.width)))
+                img = img.resize((1280, nh), Image.Resampling.BILINEAR)
+            _gui._LAST_SCREEN = (vx, vy, sw, sh, 1000, 1000)
+            img = _gui._draw_coord_ruler(img)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=62)
+            return [(buf.getvalue(), "image/jpeg")]
+        except Exception:
+            return []
+
+    def _emit_tool_scan_events(self, name: str, args: dict[str, Any] | None) -> None:
+        """Show HUD scanner overlay for see_screen or target-lock reticle for visual click_at."""
+        a = args or {}
+        if name == "see_screen":
+            self._emit("scan_screen", "start", "ANU VISION · SCANNING")
+        elif name == "click_at" and "x" in a and "y" in a:
+            try:
+                from .tools import gui as _gui
+                sx, sy = _gui._map_coords(int(a["x"]), int(a["y"]))
+                self._emit("scan_target", sx, sy, "TARGET LOCKED")
+            except Exception:
+                pass
+
+    def _run_agent(self, seq: int, text: str, done_ev: threading.Event | None,
+                   tried_providers: set[str] | None = None) -> None:
         used_media = False
         live_buf = ""
+        tool_actions: list[str] = []
+        if self.see_screen_enabled and _RE_SCREEN_SCAN_TRIGGER.search(text or ""):
+            self._emit("scan_screen", "start", "ANU VISION · SCANNING")
+        screen_att = self._capture_screen_for_brain()
         try:
             def on_delta(d: str) -> None:
                 nonlocal live_buf
@@ -1538,8 +1845,6 @@ class AgentController:
                 clean = _clean_caption_text(live_buf)
                 if clean:
                     self._emit("live_caption", clean)
-                if chunker:
-                    chunker.feed(d)
 
             def on_tool(name: str, args: dict) -> None:
                 nonlocal used_media
@@ -1547,15 +1852,39 @@ class AgentController:
                     return
                 if name == "media_control":
                     used_media = True
+                self._emit_tool_scan_events(name, args)
                 action, caption = describe_tool_action(name, args)
+                tool_actions.append(action.rstrip("."))
                 self._emit("working", action, caption)
 
-            reply = self.agent.chat(text, on_text=on_delta, on_tool=on_tool)
+            try:
+                reply = self.agent.chat(
+                    text, on_text=on_delta, on_tool=on_tool,
+                    attachments=screen_att or None, cancel_ev=self._cancel_ev,
+                )
+            except TypeError:
+                # Backwards-compatible fallback for mocked/simple Agent doubles in unit tests
+                reply = self.agent.chat(text, on_text=on_delta, on_tool=on_tool)
+            except Exception as img_err:
+                if (
+                    screen_att
+                    and getattr(img_err, "code", None) == 400
+                    and not self._cancel_ev.is_set()
+                    and "thought_signature" not in str(img_err).lower()
+                ):
+                    reply = self.agent.chat(text, on_text=on_delta, on_tool=on_tool, cancel_ev=self._cancel_ev)
+                else:
+                    raise
             if seq != self._turn_seq or self._cancel_ev.is_set():
                 return
-            if chunker:
-                chunker.flush()
             full_clean = _clean_caption_text(reply)
+            self._log_turn_activity(
+                text,
+                actions=tool_actions,
+                reply_msg=full_clean or "Your request is completed.",
+                status="completed",
+                provider=self.active_provider,
+            )
             if used_media:
                 info = detect_media_window() or ("Playing Media", "Media Control")
                 self.music_playing = True
@@ -1564,20 +1893,20 @@ class AgentController:
                 self._emit("completed", full_clean or "Your request is completed.")
         except Exception as e:
             code = getattr(e, "code", None)
+            tried = set(tried_providers or ())
+            tried.add(self.active_provider)
             if self.auto_fallback and code in (429, 500, 502, 503, 404) and seq == self._turn_seq and not self._cancel_ev.is_set():
-                nxt = self._next_configured_provider()
+                nxt = self._next_configured_provider(exclude=tried)
                 if nxt:
                     self._emit("caption", f"{self.active_provider} busy — switching to {nxt}...")
                     self.switch_provider(nxt)
-                    self._run_agent(seq, text, done_ev)
+                    self._run_agent(seq, text, done_ev, tried_providers=tried)
                     return
             if seq == self._turn_seq and not self._cancel_ev.is_set():
                 from .memory import redact_secrets
                 msg = f"{type(e).__name__}: {redact_secrets(str(e))[:140]}"
                 self._emit("error", msg)
         finally:
-            if barge:
-                barge.stop()
             if seq == self._turn_seq:
                 self.busy = False
             if done_ev:
@@ -1712,9 +2041,45 @@ class AgentController:
             if self.mem:
                 self.mem.set_meta("always_on_top", "1" if self.always_on_top else "0")
         elif key == "opacity":
-            self.opacity = max(0.75, min(1.0, float(value)))
+            self.opacity = max(0.20, min(1.0, float(value)))
             if self.mem:
                 self.mem.set_meta("opacity", f"{self.opacity:.2f}")
+        elif key == "see_screen":
+            self.see_screen_enabled = bool(value)
+            if self.live_session is not None:
+                self.live_session.see_screen = self.see_screen_enabled
+            if self.mem:
+                self.mem.set_meta("see_screen", "1" if self.see_screen_enabled else "0")
+        elif key == "live_model":
+            m = str(value).strip() or "gemini-4-live"
+            self.live_model = m
+            if self.settings:
+                self.settings.live_model = m
+                from .config import save_env_value
+                save_env_value("SKYDIVE_LIVE_MODEL", m)
+            if self.mem:
+                self.mem.set_meta("live_model", m)
+        elif key == "live_voice":
+            v = str(value).strip() or "Aoede"
+            self.live_voice = v
+            if self.settings:
+                self.settings.live_voice = v
+                from .config import save_env_value
+                save_env_value("SKYDIVE_LIVE_VOICE", v)
+            if self.mem:
+                self.mem.set_meta("live_voice", v)
+        elif key == "live_mode":
+            self.live_mode_default = bool(value)
+            if self.settings:
+                self.settings.live_mode = self.live_mode_default
+            if self.mem:
+                self.mem.set_meta("live_mode", "1" if self.live_mode_default else "0")
+        elif key == "live_volume":
+            self.live_volume = max(0, min(100, int(round(float(value)))))
+            if self.live_session is not None:
+                self.live_session.set_volume(self.live_volume / 100.0)
+            if self.mem:
+                self.mem.set_meta("live_volume", str(self.live_volume))
         elif key == "position":
             self.position = "bottom" if value == "bottom" else "top"
             if self.mem:
@@ -1740,9 +2105,7 @@ class AgentController:
             else:
                 self._wake_stop.set()
         elif key == "gemini_model":
-            m = str(value)
-            if m not in MODEL_CHOICES:
-                m = MODEL_CHOICES[0]
+            m = str(value).strip() or MODEL_CHOICES[0]
             if self.agent and getattr(self.agent.provider, "name", "") == "gemini":
                 self.agent.provider.model = m
             if self.settings:
@@ -1764,10 +2127,12 @@ class AgentController:
         except OSError:
             return False
 
-    def _next_configured_provider(self) -> str | None:
+    def _next_configured_provider(self, exclude: set[str] | None = None) -> str | None:
+        skip = set(exclude or ())
+        skip.add(self.active_provider)
         order = []
         for p in FREE_PROVIDERS:
-            if p == self.active_provider or not self.settings:
+            if p in skip or not self.settings:
                 continue
             if p == "ollama":
                 if self._is_ollama_running():
@@ -1790,11 +2155,7 @@ class AgentController:
         if model.strip():
             self.settings.set_model(p, model.strip(), persist=True)
         if p == "gemini" and api_key.strip():
-            try:
-                from google import genai
-                self._gemini_client = genai.Client(api_key=api_key.strip())
-            except Exception:
-                pass
+            self._gemini_client = None
         self._emit("prefs")
         return f"Saved {FREE_PROVIDERS[p]['label']} key!"
 
@@ -1819,11 +2180,7 @@ class AgentController:
             if key:
                 self.settings.set_api_key(p, key, persist=True)
                 if p == "gemini":
-                    try:
-                        from google import genai
-                        self._gemini_client = genai.Client(api_key=key)
-                    except Exception:
-                        pass
+                    self._gemini_client = None
             if p == "custom" and burl:
                 self.settings.custom_base_url = burl
                 save_env_value("CUSTOM_BASE_URL", burl)
@@ -1881,6 +2238,7 @@ class AgentController:
         self._hf_stop.set()
         self._wake_stop.set()
         self.hands_free = False
+        self.stop_live_voice(silent=True)
         try:
             from .music_service import music_service
             music_service.stop()

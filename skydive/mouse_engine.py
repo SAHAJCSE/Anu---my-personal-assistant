@@ -457,7 +457,7 @@ def click_ui_element(
 
     idx = max(0, int(index) - 1)
     if idx >= len(hits):
-        return {"ok": False, "error": f"Only found {len(hits)} matching element(s) for '{query}'."}
+        return {"ok": False, "error": f"Only found {len(hits)} matching element(s) for '{query}'.", "needs_vision": True}
 
     # Check ambiguity only when no explicit index > 1 was requested and two distinct elements tie closely
     if index == 1 and len(hits) >= 2:

@@ -14,9 +14,50 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+
+_HTTP_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    """Shared keep-alive requests.Session for connection pooling across STT & LLM calls."""
+    global _HTTP_SESSION
+    with _HTTP_LOCK:
+        if _HTTP_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=6, pool_maxsize=12)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _HTTP_SESSION = sess
+        return _HTTP_SESSION
+
+
+def _http_post(url: str, **kwargs):
+    """Use shared keep-alive Session unless requests.post was mocked/monkeypatched."""
+    import requests
+    if getattr(requests.post, "__module__", "") != "requests.api":
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
+
+def supports_vision(provider: str, model: str = "") -> bool:
+    """Return True if the selected provider + model accepts image attachments."""
+    p = (provider or "").lower().strip()
+    m = (model or "").lower().strip()
+    if p in ("gemini", "anthropic"):
+        return True
+    if p == "groq":
+        return any(k in m for k in ("llama-4", "scout", "maverick", "vision"))
+    if p in ("openrouter", "custom", "ollama", "mistral"):
+        return any(k in m for k in ("gemini", "gpt-4o", "gpt-4.1", "claude-3", "claude-4", "llama-4", "pixtral", "vision", "-vl", "llava", "gemma-3"))
+    return False
 
 
 FREE_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -26,9 +67,15 @@ FREE_PROVIDERS: dict[str, dict[str, Any]] = {
         "env_key": "GEMINI_API_KEY",
         "model_env": "SKYDIVE_GEMINI_MODEL",
         "default_model": "gemini-3.5-flash-lite",
-        "fast_models": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"],
+        "fast_models": [
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-3.5-flash",
+            "gemini-3.6-flash",
+        ],
         "signup_url": "https://aistudio.google.com/apikey",
-        "note": "Free tier · Native voice + vision + tools",
+        "note": "Fastest free tier · Vision + tools + audio STT",
     },
     "groq": {
         "label": "Groq",
@@ -36,9 +83,13 @@ FREE_PROVIDERS: dict[str, dict[str, Any]] = {
         "env_key": "GROQ_API_KEY",
         "model_env": "SKYDIVE_GROQ_MODEL",
         "default_model": "llama-3.3-70b-versatile",
-        "fast_models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "meta-llama/llama-4-scout-17b-16e-instruct"],
+        "fast_models": [
+            "llama-3.1-8b-instant",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "llama-3.3-70b-versatile",
+        ],
         "signup_url": "https://console.groq.com/keys",
-        "note": "Free tier · Ultra-fast LPU speed",
+        "note": "Ultra-fast LPU speed · Llama 4 Scout supports vision",
     },
     "deepseek": {
         "label": "DeepSeek",
@@ -131,29 +182,107 @@ class Provider:
     def ping(self) -> str: ...
 
 
-# ------------------------------------------------------------------ Gemini
+# ------------------------------------------------------------------ Gemini (zero-import fast REST + optional SDK client)
+@dataclass
+class _RestFnCall:
+    id: str = ""
+    name: str = ""
+    args: dict = field(default_factory=dict)
+
+
+@dataclass
+class _RestFnResp:
+    id: str = ""
+    name: str = ""
+    response: dict = field(default_factory=dict)
+
+
+@dataclass
+class _RestInlineData:
+    data: bytes = b""
+    mime_type: str = "application/octet-stream"
+
+
+@dataclass
+class _RestPart:
+    text: str | None = None
+    thought: bool = False
+    thought_signature: str = ""
+    function_call: _RestFnCall | None = None
+    function_response: _RestFnResp | None = None
+    inline_data: _RestInlineData | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any]
+        if self.function_call is not None:
+            fc: dict[str, Any] = {"name": self.function_call.name, "args": self.function_call.args or {}}
+            if self.function_call.id:
+                fc["id"] = self.function_call.id
+            out = {"functionCall": fc}
+        elif self.function_response is not None:
+            fr: dict[str, Any] = {"name": self.function_response.name, "response": self.function_response.response}
+            if self.function_response.id:
+                fr["id"] = self.function_response.id
+            out = {"functionResponse": fr}
+        elif self.inline_data is not None:
+            out = {
+                "inlineData": {
+                    "mimeType": self.inline_data.mime_type,
+                    "data": base64.b64encode(self.inline_data.data).decode("ascii"),
+                }
+            }
+        else:
+            out = {"text": self.text or ""}
+            if self.thought:
+                out["thought"] = True
+        if self.thought_signature:
+            out["thoughtSignature"] = self.thought_signature
+        return out
+
+
+@dataclass
+class _RestContent:
+    role: str
+    parts: list[_RestPart] = field(default_factory=list)
+
+    def to_json(self) -> dict[str, Any]:
+        return {"role": self.role, "parts": [p.to_json() for p in self.parts]}
+
+
 class GeminiProvider(Provider):
     name = "gemini"
     RETRY_CODES = (429, 500, 503)
+    BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
     def __init__(self, api_key: str, model: str, max_tokens: int = 2048, client=None):
-        from google import genai
-        from google.genai import types
-        self.types = types
-        self.client = client or genai.Client(api_key=api_key)
+        self.api_key = api_key
         self.model, self.max_tokens = model, max_tokens
+        self.client = client
+        self.types = None
+        if client is not None:
+            from google.genai import types
+            self.types = types
         self.history: list = []
 
     def add_user(self, text: str) -> None:
-        t = self.types
-        self.history.append(t.Content(role="user", parts=[t.Part(text=text)]))
+        if self.types is not None:
+            t = self.types
+            self.history.append(t.Content(role="user", parts=[t.Part(text=text)]))
+        else:
+            self.history.append(_RestContent(role="user", parts=[_RestPart(text=text)]))
 
     def add_user_audio(self, audio_bytes: bytes, mime_type: str = "audio/wav", hint: str = "") -> None:
-        t = self.types
-        parts = [t.Part.from_bytes(data=audio_bytes, mime_type=mime_type)]
-        if hint:
-            parts.append(t.Part(text=hint))
-        self.history.append(t.Content(role="user", parts=parts))
+        if self.types is not None:
+            t = self.types
+            parts = [t.Part.from_bytes(data=audio_bytes, mime_type=mime_type)]
+            if hint:
+                parts.append(t.Part(text=hint))
+            self.history.append(t.Content(role="user", parts=parts))
+        else:
+            parts = [_RestPart(inline_data=_RestInlineData(data=audio_bytes, mime_type=mime_type))]
+            if hint:
+                parts.append(_RestPart(text=hint))
+            self.history.append(_RestContent(role="user", parts=parts))
 
     def _config(self, system: str, tool_schemas: list[dict], max_tokens: int | None = None):
         t = self.types
@@ -164,7 +293,108 @@ class GeminiProvider(Provider):
             max_output_tokens=max_tokens or self.max_tokens,
             automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True))
 
+    def _complete_rest(self, system: str, tool_schemas: list[dict], on_text, max_tokens: int | None = None) -> Turn:
+        eff_tokens = max_tokens or self.max_tokens
+        if tool_schemas:
+            eff_tokens = max(1024, eff_tokens)
+        payload: dict[str, Any] = {
+            "contents": [c.to_json() for c in self.history],
+            "generationConfig": {"maxOutputTokens": eff_tokens},
+        }
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if tool_schemas:
+            payload["tools"] = [{
+                "functionDeclarations": [
+                    {
+                        "name": s["name"],
+                        "description": s["description"],
+                        "parametersJsonSchema": s["input_schema"],
+                    }
+                    for s in tool_schemas
+                ]
+            }]
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+
+        for attempt in range(3):
+            parts: list[_RestPart] = []
+            streamed = False
+            url = f"{self.BASE_URL}/models/{self.model}:streamGenerateContent?alt=sse"
+            try:
+                with _http_post(url, headers=headers, json=payload, stream=True, timeout=45) as resp:
+                    if not resp.ok:
+                        code = resp.status_code
+                        from .memory import redact_secrets
+                        err = RuntimeError(f"gemini HTTP {code}: {redact_secrets(resp.text[:240])}")
+                        err.code = code  # type: ignore[attr-defined]
+                        raise err
+                    for raw in resp.iter_lines(decode_unicode=True):
+                        if not raw or not raw.startswith("data:"):
+                            continue
+                        data_s = raw[5:].strip()
+                        if not data_s or data_s == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(data_s)
+                        except json.JSONDecodeError:
+                            continue
+                        cands = chunk.get("candidates") or []
+                        if not cands:
+                            continue
+                        raw_parts = (cands[0].get("content") or {}).get("parts") or []
+                        for rp in raw_parts:
+                            is_thought = bool(rp.get("thought"))
+                            sig = str(rp.get("thoughtSignature") or "")
+                            txt = rp.get("text")
+                            fc = rp.get("functionCall")
+                            if txt is not None:
+                                parts.append(_RestPart(text=txt, thought=is_thought, thought_signature=sig))
+                                if txt and not is_thought and on_text:
+                                    streamed = True
+                                    on_text(txt)
+                            elif fc:
+                                parts.append(_RestPart(
+                                    thought_signature=sig,
+                                    function_call=_RestFnCall(
+                                        id=str(fc.get("id") or f"call_{len(parts)}"),
+                                        name=str(fc.get("name") or ""),
+                                        args=dict(fc.get("args") or {}),
+                                    )
+                                ))
+                            elif sig:
+                                parts.append(_RestPart(text="", thought=is_thought, thought_signature=sig))
+                break
+            except Exception as e:
+                code = getattr(e, "code", None)
+                if code == 404 and self.model != "gemini-3.5-flash-lite" and not streamed:
+                    self.model = "gemini-3.5-flash-lite"
+                    continue
+                if code in self.RETRY_CODES and not streamed and attempt < 1:
+                    time.sleep(0.25)
+                    continue
+                raise
+
+        turn = Turn()
+        for part in parts:
+            if part.text and not part.thought:
+                turn.text += part.text
+            if part.function_call:
+                fc = part.function_call
+                turn.calls.append(ToolCall(fc.id or f"call_{len(turn.calls)}", fc.name, dict(fc.args or {})))
+        if parts and (turn.text or turn.calls):
+            self.history.append(_RestContent(role="model", parts=parts))
+        else:
+            turn.text = "(Gemini returned an empty response - possibly blocked or rate limited. Try again.)"
+            if self.history:
+                self.history.pop()
+        return turn
+
     def complete(self, system, tool_schemas, on_text, max_tokens: int | None = None) -> Turn:
+        if self.client is None or self.types is None:
+            return self._complete_rest(system, tool_schemas, on_text, max_tokens=max_tokens)
         t, cfg = self.types, self._config(system, tool_schemas, max_tokens=max_tokens)
         for attempt in range(4):
             parts, streamed = [], False
@@ -196,7 +426,7 @@ class GeminiProvider(Provider):
             if part.function_call:
                 fc = part.function_call
                 turn.calls.append(ToolCall(fc.id or f"call_{len(turn.calls)}", fc.name, dict(fc.args or {})))
-        if parts:
+        if parts and (turn.text or turn.calls):
             self.history.append(t.Content(role="model", parts=parts))
         else:
             turn.text = "(Gemini returned an empty response - possibly blocked or rate limited. Try again.)"
@@ -204,19 +434,42 @@ class GeminiProvider(Provider):
         return turn
 
     def add_tool_results(self, results) -> None:
-        t = self.types
-        parts = [t.Part(function_response=t.FunctionResponse(
-            id=call.id, name=call.name, response={"error": out} if is_err else {"result": out}))
-            for call, out, is_err in results]
-        self.history.append(t.Content(role="user", parts=parts))
+        if self.types is not None:
+            t = self.types
+            parts = [t.Part(function_response=t.FunctionResponse(
+                id=call.id, name=call.name, response={"error": out} if is_err else {"result": out}))
+                for call, out, is_err in results]
+            self.history.append(t.Content(role="user", parts=parts))
+        else:
+            parts = [_RestPart(function_response=_RestFnResp(
+                id=call.id, name=call.name, response={"error": out} if is_err else {"result": out}))
+                for call, out, is_err in results]
+            self.history.append(_RestContent(role="user", parts=parts))
 
     def add_attachments(self, attachments: list[tuple[bytes, str]]) -> None:
         if not attachments or not self.history:
             return
-        t = self.types
-        self.history[-1].parts.extend(
-            t.Part.from_bytes(data=data, mime_type=mime) for data, mime in attachments
-        )
+        if self.types is not None:
+            t = self.types
+            self.history[-1].parts.extend(
+                t.Part.from_bytes(data=data, mime_type=mime) for data, mime in attachments
+            )
+        else:
+            self.history[-1].parts.extend(
+                _RestPart(inline_data=_RestInlineData(data=data, mime_type=mime)) for data, mime in attachments
+            )
+
+    def prune_ephemeral_media(self) -> None:
+        """Drop raw image/audio bytes from completed turns to keep RAM tiny on low-memory PCs."""
+        for msg in self.history:
+            parts = getattr(msg, "parts", None) or []
+            cleaned = []
+            for p in parts:
+                if getattr(p, "inline_data", None) is not None:
+                    cleaned.append(_RestPart(text="[screen/audio attachment]") if self.types is None else self.types.Part(text="[screen/audio attachment]"))
+                else:
+                    cleaned.append(p)
+            msg.parts = cleaned
 
     def trim(self, limit: int) -> None:
         if len(self.history) <= limit:
@@ -229,8 +482,21 @@ class GeminiProvider(Provider):
             self.history.pop(0)
 
     def ping(self) -> str:
-        r = self.client.models.generate_content(model=self.model, contents="Reply with the single word: ok")
-        return (r.text or "").strip()[:40]
+        if self.client is not None:
+            r = self.client.models.generate_content(model=self.model, contents="Reply with the single word: ok")
+            return (r.text or "").strip()[:40]
+        url = f"{self.BASE_URL}/models/{self.model}:generateContent"
+        r = _http_post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
+            json={"contents": [{"role": "user", "parts": [{"text": "Reply with the single word: ok"}]}],
+                  "generationConfig": {"maxOutputTokens": 12}},
+            timeout=15,
+        )
+        r.raise_for_status()
+        cands = r.json().get("candidates") or []
+        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+        return "".join(p.get("text", "") for p in parts).strip()[:40]
 
 
 # ------------------------------------------------------------------ OpenAI-compatible (Groq / DeepSeek / OpenRouter / Cerebras / Mistral / Custom)
@@ -276,8 +542,6 @@ class OpenAICompatProvider(Provider):
         ]
 
     def complete(self, system, tool_schemas, on_text, max_tokens: int | None = None) -> Turn:
-        import requests
-
         msgs = [{"role": "system", "content": system}] + self.history
         payload: dict[str, Any] = {
             "model": self.model,
@@ -293,7 +557,7 @@ class OpenAICompatProvider(Provider):
         text_buf = ""
         tc_acc: dict[int, dict[str, str]] = {}
 
-        with requests.post(url, headers=self._headers(), json=payload, stream=True, timeout=45) as resp:
+        with _http_post(url, headers=self._headers(), json=payload, stream=True, timeout=45) as resp:
             if not resp.ok:
                 from .memory import redact_secrets
                 err_txt = redact_secrets(resp.text[:240])
@@ -367,11 +631,32 @@ class OpenAICompatProvider(Provider):
     def add_attachments(self, attachments: list[tuple[bytes, str]]) -> None:
         if not attachments:
             return
-        parts: list[dict[str, Any]] = [{"type": "text", "text": "Here is the captured screenshot:"}]
+        # Attach screenshot directly onto the latest user message when possible so vision models see it cleanly.
+        parts: list[dict[str, Any]] = []
+        if self.history and self.history[-1]["role"] == "user":
+            prev = self.history[-1].get("content")
+            if isinstance(prev, str):
+                parts.append({"type": "text", "text": prev})
+            elif isinstance(prev, list):
+                parts.extend(prev)
+            for data, mime in attachments:
+                b64 = base64.b64encode(data).decode("ascii")
+                parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            self.history[-1]["content"] = parts
+            return
+        parts.append({"type": "text", "text": "Here is the captured screenshot:"})
         for data, mime in attachments:
             b64 = base64.b64encode(data).decode("ascii")
             parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
         self.history.append({"role": "user", "content": parts})
+
+    def prune_ephemeral_media(self) -> None:
+        """Strip base64 screenshot payloads from completed turns so RAM stays minimal."""
+        for msg in self.history:
+            content = msg.get("content")
+            if isinstance(content, list):
+                texts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                msg["content"] = "\n".join(t for t in texts if t).strip() or "[screenshot]"
 
     def trim(self, limit: int) -> None:
         if len(self.history) <= limit:
@@ -381,8 +666,7 @@ class OpenAICompatProvider(Provider):
             self.history.pop(0)
 
     def ping(self) -> str:
-        import requests
-        r = requests.post(
+        r = _http_post(
             f"{self.base_url}/chat/completions",
             headers=self._headers(),
             json={"model": self.model, "messages": [{"role": "user", "content": "Reply with: ok"}], "max_tokens": 10},
@@ -440,10 +724,7 @@ def make_provider(settings, provider_name: str | None = None, model_override: st
         if not settings.gemini_api_key:
             raise RuntimeError("GEMINI_API_KEY is missing. Add it in .env or Settings → APIs "
                                "(free key: https://aistudio.google.com/apikey).")
-        try:
-            return GeminiProvider(settings.gemini_api_key, model_override or settings.gemini_model, settings.max_tokens)
-        except ImportError:
-            raise RuntimeError("Package 'google-genai' is not installed. Run: pip install -r requirements.txt")
+        return GeminiProvider(settings.gemini_api_key, model_override or settings.gemini_model, settings.max_tokens)
 
     if name == "ollama":
         meta = FREE_PROVIDERS["ollama"]

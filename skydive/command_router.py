@@ -105,12 +105,21 @@ _FAST_LAUNCH: dict[str, tuple[str, str]] = {
     "gemini": ("url", "https://gemini.google.com"),
     "spotify": ("url", "https://open.spotify.com"),
     "gmail": ("url", "https://mail.google.com"),
+    "google calendar": ("url", "https://calendar.google.com"),
+    "gcalendar": ("url", "https://calendar.google.com"),
+    "google drive": ("url", "https://drive.google.com"),
+    "gdrive": ("url", "https://drive.google.com"),
+    "microsoft to do": ("uwp", "Microsoft.Todos_8wekyb3d8bbwe!App"),
+    "ms todo": ("uwp", "Microsoft.Todos_8wekyb3d8bbwe!App"),
+    "to do": ("uwp", "Microsoft.Todos_8wekyb3d8bbwe!App"),
     "linkedin": ("url", "https://www.linkedin.com"),
     "stackoverflow": ("url", "https://stackoverflow.com"),
     "instagram": ("url", "https://www.instagram.com"),
     "twitter": ("url", "https://x.com"),
     "reddit": ("url", "https://www.reddit.com"),
     "notion": ("url", "https://www.notion.so"),
+    "amazon": ("url", "https://www.amazon.in"),
+    "amazon.in": ("url", "https://www.amazon.in"),
     "drive": ("url", "https://drive.google.com"),
     "calendar": ("url", "https://calendar.google.com"),
     "downloads": ("folder", str(Path.home() / "Downloads")),
@@ -352,6 +361,12 @@ _RE_LANG_SWITCH = re.compile(
     r"|(hindi|english|hinglish)\s+(?:mein|me)\s+(?:baat\s+kar(?:o|e)?|bolo|reply\s+kar(?:o|e)?))",
     re.I,
 )
+_RE_GEMINI_LIVE = re.compile(
+    r"^(?:(?:start|open|launch|enable|turn\s+on|switch\s+to)\s+)?"
+    r"(?:gemini\s+live(?:\s+voice(?:\s+to\s+voice)?)?|live\s+voice(?:\s+to\s+voice)?|voice\s+to\s+voice(?:\s+mode)?|live\s+talk)"
+    r"(?:\s+mode)?(?:\s+(?:on|start|chalu)?\s*(?:kar(?:o| do)?|shuru\s+kar(?:o| do)?))?$",
+    re.I,
+)
 _RE_MOUSE_COORDS_CLICK = re.compile(
     r"^(?:(double|right|left)\s+click(?:\s+at)?|click(?:\s+at)?)\s+(\d{1,5})\s*[,\s]\s*(\d{1,5})$"
     r"|^move\s+(?:cursor\s+|mouse\s+)?(?:to\s+)?(\d{1,5})\s*[,\s]\s*(\d{1,5})\s+and\s+(?:(double|right|left)\s+)?click$",
@@ -373,6 +388,12 @@ _RE_MOUSE_CLICK_HERE = re.compile(
 _RE_MOUSE_HOVER = re.compile(r"^hover(?:\s+over|\s+on)?\s+(?:the\s+)?(.+)$", re.I)
 _RE_MOUSE_UI_CLICK = re.compile(
     r"^(?:(double|right|left)\s+)?click(?:\s+on)?\s+(?:the\s+)?(.+)$",
+    re.I,
+)
+_RE_VISUAL_SCREEN_CUE = re.compile(
+    r"(?:\b(?:see|look(?:\s+at)?|watch|check|inspect|read|scan|dekho|dekh)\s+(?:the\s+|my\s+)?screen\b"
+    r"|\b(?:from|on|in)\s+(?:the\s+|my\s+)?(?:feed|screen|thumbnail|thumbnails)\b"
+    r"|\b(?:thumbnail|top\s+right|top\s+left|bottom\s+right|bottom\s+left|right\s+side|left\s+side)\b)",
     re.I,
 )
 _ORDINAL_MAP = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
@@ -467,14 +488,15 @@ class CommandParser:
         norm = low.replace("wi fi", "wifi").replace("wi-fi", "wifi").replace("per cent", "percent")
 
         # Ultra-fast path for simple app launching (<0.2ms, zero regex-compile overhead)
-        m_fast = _RE_FAST_OPEN_SIMPLE.match(norm)
-        if m_fast:
-            target = _clean_app_target(m_fast.group(1))
-            if target and target not in _NON_APP_OPEN_TARGETS and not target.startswith("spotify "):
-                if target == "spotify":
-                    return Command(intent="spotify_open", mode="action", raw=raw_text)
-                if _find_local_app_spec(target) is not None:
-                    return Command(intent="open_app", mode="action", query="vs code" if target in ("work", "work mode", "coding", "coding mode") else target, raw=raw_text)
+        if not re.search(r"\b(?:and|aur|then)\b|,", norm):
+            m_fast = _RE_FAST_OPEN_SIMPLE.match(norm)
+            if m_fast:
+                target = _clean_app_target(m_fast.group(1))
+                if target and target not in _NON_APP_OPEN_TARGETS and not target.startswith("spotify "):
+                    if target == "spotify":
+                        return Command(intent="spotify_open", mode="action", raw=raw_text)
+                    if _find_local_app_spec(target) is not None:
+                        return Command(intent="open_app", mode="action", query="vs code" if target in ("work", "work mode", "coding", "coding mode") else target, raw=raw_text)
 
         if norm in ("work", "work mode", "start work", "open work", "coding mode", "kaam shuru karo", "kaam karo"):
             return Command(intent="open_app", mode="action", query="vs code", raw=raw_text)
@@ -540,6 +562,8 @@ class CommandParser:
         if m_lang:
             lang = next(g for g in m_lang.groups() if g is not None).lower()
             return Command(intent="set_language", mode="state", query=lang, raw=raw_text)
+        if _RE_GEMINI_LIVE.fullmatch(norm):
+            return Command(intent="gemini_live", mode="state", raw=raw_text)
 
         # -------------------------------------------------- 0a. Ultra-Fast Mouse Movement & Clicking
         m_mc = _RE_MOUSE_COORDS_CLICK.match(norm)
@@ -905,6 +929,20 @@ class CommandParser:
         if re.fullmatch(r"(?:gaana|song|music)\s+(?:bajao|chala(?:o| de| do)|laga(?:o| de| do))", norm):
             return Command(intent="play_music", mode="action", query="trending Hindi songs", raw=raw_text)
 
+        # -------------------------------------------------- 8b. Direct Open Site & Search (Zero LLM / Single Tab)
+        m_site_search = re.match(
+            r"^(?:open|launch|go\s+to|visit)\s+(amazon|youtube|yt|github|wikipedia|wiki|google|bing|chatgpt|spotify)"
+            r"(?:\.(?:com|in|org))?\s+(?:and|&|then|,)?\s*(?:search(?:\s+for)?|find|look\s+up)\s+(.+)$",
+            cleaned,
+            flags=re.I,
+        )
+        if m_site_search:
+            raw_site = m_site_search.group(1).lower()
+            site_key = {"yt": "youtube", "wiki": "wikipedia"}.get(raw_site, raw_site)
+            q_s = m_site_search.group(2).strip(" .!?")
+            if q_s:
+                return Command(intent="web_search", mode="action", query=q_s, raw=raw_text, extra={"site": site_key})
+
         # -------------------------------------------------- 9. Fast App / Settings / Folder Launcher (with optional parallel followup)
         m_comp = re.match(
             r"^(?:open|launch|start)\s+([a-z0-9 ._-]{2,36}?)(?:\s+app)?\s+(?:and|aur|,|then)\s+(.+)$",
@@ -944,6 +982,23 @@ class CommandParser:
             if tgt_w not in ("tab", "this tab", "current tab", "anu", "yourself"):
                 return Command(intent="window_action", mode="action", query=tgt_w, raw=raw_text, extra={"action": act_w})
 
+        m_site_on = re.match(
+            r"^(?:search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+(amazon|github|wikipedia|wiki|bing|chatgpt)"
+            r"|(amazon|github|wikipedia|wiki|bing)\s+(?:pe|par|search(?:\s+for)?)\s+(.+))$",
+            cleaned,
+            flags=re.I,
+        )
+        if m_site_on:
+            if m_site_on.group(1):
+                q_s = m_site_on.group(1).strip(" .!?")
+                raw_site = m_site_on.group(2).lower()
+            else:
+                raw_site = m_site_on.group(3).lower()
+                q_s = re.sub(r"\s+(?:search\s+kar(?:o| do)?|search)$", "", (m_site_on.group(4) or ""), flags=re.I).strip(" .!?")
+            site_key = {"wiki": "wikipedia"}.get(raw_site, raw_site)
+            if q_s:
+                return Command(intent="web_search", mode="action", query=q_s, raw=raw_text, extra={"site": site_key})
+
         m_yt = re.match(r"^(?:search\s+(?:for\s+)?(.+?)\s+on\s+youtube|youtube\s+(?:pe|par|search)\s+(.+))$", cleaned, flags=re.I)
         if m_yt:
             q = (m_yt.group(1) or m_yt.group(2) or "").strip(" .!?")
@@ -968,6 +1023,11 @@ class CommandParser:
         if not cleaned:
             return [], ""
 
+        # Holistic visual-screen instructions (e.g. "see the screen and click on second video from my feed")
+        # must NEVER be split or hijacked by UIA name matching; route straight to the vision agent.
+        if _RE_VISUAL_SCREEN_CUE.search(cleaned):
+            return [], ""
+
         # Fast path when there are no conjunctions
         if not _RE_MULTI_SPLIT.search(cleaned):
             single = CommandParser.parse(raw_text)
@@ -976,9 +1036,9 @@ class CommandParser:
             fu = str((single.extra or {}).get("followup") or "").strip()
             return [single], fu
 
-        # Check if it's a single holistic intent (e.g. 'open spotify and play X' or 'remember A and B')
+        # Check if it's a single holistic intent (e.g. 'open spotify and play X' or 'open amazon and search X')
         single = CommandParser.parse(raw_text)
-        if single is not None and single.intent in ("spotify_play", "play_music", "memory_save", "memory_search"):
+        if single is not None and single.intent in ("spotify_play", "play_music", "memory_save", "memory_search", "web_search"):
             return [single], ""
 
         parts = [p.strip(" .!?") for p in _RE_MULTI_SPLIT.split(cleaned) if p.strip(" .!?")]
@@ -1034,15 +1094,71 @@ class CommandValidator:
         return True, ""
 
 
+_APP_DISPLAY_NAMES = {
+    "yt": "YouTube",
+    "youtube": "YouTube",
+    "lc": "LeetCode",
+    "leetcode": "LeetCode",
+    "gfg": "GeeksforGeeks",
+    "geeksforgeeks": "GeeksforGeeks",
+    "vs code": "VS Code",
+    "vscode": "VS Code",
+    "code": "VS Code",
+    "chatgpt": "ChatGPT",
+    "github": "GitHub",
+    "aistudio": "AI Studio",
+    "ai studio": "AI Studio",
+    "gmail": "Gmail",
+    "calendar": "Google Calendar",
+    "google calendar": "Google Calendar",
+    "drive": "Google Drive",
+    "google drive": "Google Drive",
+    "microsoft to do": "Microsoft To Do",
+    "ms todo": "Microsoft To Do",
+    "to do": "Microsoft To Do",
+}
+
+
 def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = "") -> ExecutionResult:
     key = name.lower().strip()
     spec = _find_local_app_spec(key)
     if not spec:
         return ExecutionResult(False, "open_app", f"Unknown quick app '{name}'.", kind="error")
     kind, val = spec
+    nice = _APP_DISPLAY_NAMES.get(key, key.title())
     with tracker.measure("app.launch", req_id=req_id, extra={"app": key}):
         try:
-            if kind == "uri":
+            if kind == "url":
+                from .tools.desktop import open_url_in_browser
+                open_url_in_browser(val, default_browser)
+                return ExecutionResult(True, "open_app", f"Opened {nice}.", caption=f"Opened {nice}", data={"app": key})
+
+            from .tools.desktop import acquire_app_launch_slot, focus_existing_app_window
+            slot_key = val if kind == "browser" else key
+            allowed, canon = acquire_app_launch_slot(slot_key, cooldown=6.0)
+            if not allowed:
+                return ExecutionResult(
+                    True, "open_app", f"{nice} already opened.", caption=f"{nice} already open",
+                    data={"app": canon or key, "deduped": True},
+                )
+
+            if kind == "browser":
+                focused = focus_existing_app_window(canon or val)
+                if focused:
+                    return ExecutionResult(
+                        True, "open_app", f"Focused {nice}.", caption=f"Focused {nice}",
+                        data={"app": canon or key, "reused": True},
+                    )
+                exe = _LAUNCH_CACHE.get(val)
+                if not exe:
+                    from .tools.desktop import find_browser_exe
+                    exe = find_browser_exe(val)
+                if exe:
+                    _LAUNCH_CACHE[val] = exe
+                    subprocess.Popen([exe])
+                else:
+                    subprocess.Popen(["cmd", "/c", "start", "", val], creationflags=_CREATE_NO_WINDOW)
+            elif kind == "uri":
                 os.startfile(val)  # type: ignore[attr-defined]
             elif kind == "lnk":
                 os.startfile(val)  # type: ignore[attr-defined]
@@ -1053,23 +1169,6 @@ def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = ""
                 if not p.exists() and key == "desktop":
                     p = Path.home() / "Desktop"
                 os.startfile(str(p))  # type: ignore[attr-defined]
-            elif kind == "url":
-                exe = _LAUNCH_CACHE.get(default_browser)
-                if exe:
-                    subprocess.Popen([exe, val])
-                else:
-                    from .tools.desktop import open_url_in_browser
-                    open_url_in_browser(val, default_browser)
-            elif kind == "browser":
-                exe = _LAUNCH_CACHE.get(val)
-                if not exe:
-                    from .tools.desktop import find_browser_exe
-                    exe = find_browser_exe(val)
-                if exe:
-                    _LAUNCH_CACHE[val] = exe
-                    subprocess.Popen([exe])
-                else:
-                    subprocess.Popen(["cmd", "/c", "start", "", val], creationflags=_CREATE_NO_WINDOW)
             elif kind == "vscode":
                 exe = _LAUNCH_CACHE.get("vscode")
                 if not exe:
@@ -1097,7 +1196,7 @@ def _fast_launch_app(name: str, default_browser: str = "brave", req_id: str = ""
                     exe = shutil.which(val) or val
                     _LAUNCH_CACHE[val] = exe
                 subprocess.Popen([exe])
-            nice = key.title()
+            nice = _APP_DISPLAY_NAMES.get(key, key.title())
             return ExecutionResult(True, "open_app", f"Opened {nice}.", caption=f"Opened {nice}", data={"app": key})
         except Exception as e:
             return ExecutionResult(False, "open_app", f"Couldn't open {name}: {e}", kind="error")
@@ -1124,16 +1223,16 @@ class CommandEngine:
             return CommandParser.parse_multi(text)
 
     def try_execute_command(self, cmd: Command, req_id: str = "", target: BrowserTarget | None = None,
-                            cancel_ev: Any = None) -> ExecutionResult:
+                            cancel_ev: Any = None, on_status: Any = None) -> ExecutionResult:
         rid = req_id or new_request_id()
         ok, why = CommandValidator.validate(cmd)
         if not ok:
             return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
         with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
-            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev)
+            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev, on_status=on_status)
 
     def try_execute(self, text: str, req_id: str = "", target: BrowserTarget | None = None,
-                    cancel_ev: Any = None) -> ExecutionResult | None:
+                    cancel_ev: Any = None, on_status: Any = None) -> ExecutionResult | None:
         rid = req_id or new_request_id()
         with tracker.measure("intent.route", req_id=rid):
             cmd = CommandParser.parse(text)
@@ -1145,9 +1244,10 @@ class CommandEngine:
             return ExecutionResult(False, cmd.intent, why, caption=why, kind="error")
 
         with tracker.measure("command.exec", req_id=rid, extra=cmd.to_dict()):
-            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev)
+            return self._execute(cmd, rid, target=target, cancel_ev=cancel_ev, on_status=on_status)
 
-    def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None, cancel_ev: Any = None) -> ExecutionResult:
+    def _execute(self, cmd: Command, rid: str, target: BrowserTarget | None = None,
+                 cancel_ev: Any = None, on_status: Any = None) -> ExecutionResult:
         intent = cmd.intent
 
         if intent in ("sleep_pc", "lock_pc"):
@@ -1183,12 +1283,8 @@ class CommandEngine:
             ch = cmd.query.strip().lstrip("@")
             slug = ch.replace(" ", "")
             url = f"https://www.youtube.com/@{slug}" if " " not in ch else f"https://www.youtube.com/results?search_query={ch.replace(' ', '+')}"
-            exe = _LAUNCH_CACHE.get(self.default_browser)
-            if exe:
-                subprocess.Popen([exe, url])
-            else:
-                from .tools.desktop import open_url_in_browser
-                open_url_in_browser(url, self.default_browser)
+            from .tools.desktop import open_url_in_browser
+            open_url_in_browser(url, self.default_browser)
             if (cmd.extra or {}).get("subscribe"):
                 _t.sleep(2.2)
                 from . import mouse_engine
@@ -1243,6 +1339,12 @@ class CommandEngine:
                 True, intent, f"Switching language to {cmd.query}.",
                 kind="language",
                 data={"language": cmd.query},
+            )
+        if intent == "gemini_live":
+            return ExecutionResult(
+                True, intent, "Starting Gemini Live voice-to-voice.",
+                kind="gemini_live",
+                data={},
             )
 
         # --- Native Windows Mouse Movement & Clicking (zero LLM!)
@@ -1339,19 +1441,15 @@ class CommandEngine:
 
         if intent == "web_search":
             import urllib.parse as _up
-            site = (cmd.extra or {}).get("site", "google")
-            q_enc = _up.quote_plus(cmd.query)
-            url = (
-                f"https://www.youtube.com/results?search_query={q_enc}"
-                if site == "youtube"
-                else f"https://www.google.com/search?q={q_enc}"
-            )
-            exe = _LAUNCH_CACHE.get(self.default_browser)
-            if exe:
-                subprocess.Popen([exe, url])
+            from .tools.desktop import open_url_in_browser
+            from .tools.gui import _SEARCH_URLS
+            site = (cmd.extra or {}).get("site", "google").lower().strip()
+            if site == "chatgpt":
+                url = "https://chatgpt.com"
             else:
-                from .tools.desktop import open_url_in_browser
-                open_url_in_browser(url, self.default_browser)
+                tmpl = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
+                url = tmpl.format(q=_up.quote_plus(cmd.query))
+            open_url_in_browser(url, self.default_browser)
             return ExecutionResult(True, intent, f"Searching {site.title()} for {cmd.query}.")
 
         if intent == "mute_mic":
@@ -1495,7 +1593,14 @@ class CommandEngine:
             if cmd.query == "__first_cached__":
                 r = music_service.next_result(rid, self.default_browser) if music_service.is_playing() else {"ok": False, "error": "Say a song name to play."}
             else:
-                r = music_service.play_query(cmd.query, req_id=rid, default_browser=self.default_browser)
+                r = music_service.play_query(
+                    cmd.query,
+                    req_id=rid,
+                    default_browser=self.default_browser,
+                    on_status=on_status,
+                    cancel_ev=cancel_ev,
+                    emit_state=(on_status is None),
+                )
             if not r.get("ok"):
                 return ExecutionResult(False, intent, r.get("error", "Could not play music."), kind="error", data=r)
             title = r.get("title", cmd.query)

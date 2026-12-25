@@ -8,10 +8,12 @@ Falls back to opening the direct watch URL in Brave only if audio streaming fail
 from __future__ import annotations
 
 import collections
+import json
+import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from .telemetry import tracker
 from .tools.desktop import open_url_in_browser
@@ -74,6 +76,66 @@ class YouTubeMusicService:
         return self._current_title, self._current_artist, (self._playing and not self._paused)
 
     # ------------------------------------------------------------------ Search
+    @staticmethod
+    def _fast_yt_search(query: str, max_results: int = 4) -> list[dict[str, str]]:
+        """Fast YouTube HTML search (~0.8-1.5s, zero yt_dlp startup overhead)."""
+        import requests
+        r = requests.get(
+            "https://www.youtube.com/results",
+            params={"search_query": query},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=6,
+        )
+        if not r.ok or not r.text:
+            return []
+        m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", r.text, flags=re.S)
+        if m:
+            try:
+                data = json.loads(m.group(1))
+                out: list[dict[str, str]] = []
+                stack: list[Any] = [data]
+                while stack and len(out) < max_results:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        vr = cur.get("videoRenderer")
+                        if isinstance(vr, dict) and vr.get("videoId"):
+                            vid = str(vr["videoId"])
+                            runs = ((vr.get("title") or {}).get("runs") or [{}])
+                            title = str(runs[0].get("text") or "YouTube Video")
+                            owner_runs = ((vr.get("ownerText") or {}).get("runs") or [{}])
+                            channel = str(owner_runs[0].get("text") or "YouTube")
+                            out.append({
+                                "id": vid,
+                                "title": title,
+                                "channel": channel,
+                                "watch_url": f"https://www.youtube.com/watch?v={vid}",
+                            })
+                            continue
+                        stack.extend(reversed(list(cur.values())))
+                    elif isinstance(cur, list):
+                        stack.extend(reversed(cur))
+                if out:
+                    return out
+            except Exception:
+                pass
+        # Lightweight regex fallback if ytInitialData layout changed
+        vids: list[str] = []
+        for vm in re.finditer(r'"videoId":"([A-Za-z0-9_-]{11})"', r.text):
+            vid = vm.group(1)
+            if vid not in vids:
+                vids.append(vid)
+            if len(vids) >= max_results:
+                break
+        return [
+            {
+                "id": vid,
+                "title": query.title(),
+                "channel": "YouTube",
+                "watch_url": f"https://www.youtube.com/watch?v={vid}",
+            }
+            for vid in vids
+        ]
+
     def search(self, query: str, max_results: int = 4, req_id: str = "") -> list[dict[str, str]]:
         key = " ".join(query.lower().split())
         now = time.monotonic()
@@ -85,31 +147,39 @@ class YouTubeMusicService:
 
         results: list[dict[str, str]] = []
         with tracker.measure("youtube.search", req_id=req_id, extra={"query": query[:60]}):
-            import yt_dlp
-            opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "extract_flat": True,
-                "skip_download": True,
-                "default_search": f"ytsearch{max_results}",
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
-                for entry in (info or {}).get("entries") or []:
-                    if not entry:
-                        continue
-                    vid = entry.get("id")
-                    url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
-                    if vid and not url.startswith("http"):
-                        url = f"https://www.youtube.com/watch?v={vid}"
-                    if not url:
-                        continue
-                    results.append({
-                        "id": str(vid or ""),
-                        "title": str(entry.get("title") or "Unknown Title"),
-                        "channel": str(entry.get("uploader") or entry.get("channel") or "YouTube"),
-                        "watch_url": url,
-                    })
+            try:
+                results = self._fast_yt_search(query, max_results=max_results)
+            except Exception:
+                results = []
+            if not results:
+                try:
+                    import yt_dlp
+                    opts = {
+                        "quiet": True,
+                        "no_warnings": True,
+                        "extract_flat": True,
+                        "skip_download": True,
+                        "default_search": f"ytsearch{max_results}",
+                    }
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
+                        for entry in (info or {}).get("entries") or []:
+                            if not entry:
+                                continue
+                            vid = entry.get("id")
+                            url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+                            if vid and not url.startswith("http"):
+                                url = f"https://www.youtube.com/watch?v={vid}"
+                            if not url:
+                                continue
+                            results.append({
+                                "id": str(vid or ""),
+                                "title": str(entry.get("title") or "Unknown Title"),
+                                "channel": str(entry.get("uploader") or entry.get("channel") or "YouTube"),
+                                "watch_url": url,
+                            })
+                except Exception:
+                    pass
 
         if results:
             with self._lock:
@@ -132,36 +202,122 @@ class YouTubeMusicService:
                 info = ydl.extract_info(watch_url, download=False)
                 return (info or {}).get("url")
 
+    @staticmethod
+    def _open_or_navigate_youtube(url: str, default_browser: str = "brave", reuse_search_tab: bool = False) -> None:
+        """Open URL in Brave, optionally reusing the newly opened YouTube search tab via Ctrl+L."""
+        if reuse_search_tab:
+            try:
+                from .tools.gui import _find_window, _force_foreground
+                import pyautogui
+                import pyperclip
+                hit = _find_window("YouTube")
+                if hit:
+                    _force_foreground(hit[0])
+                    time.sleep(0.08)
+                    old_clip = ""
+                    try:
+                        old_clip = pyperclip.paste()
+                    except Exception:
+                        pass
+                    pyperclip.copy(url)
+                    pyautogui.hotkey("ctrl", "l")
+                    time.sleep(0.05)
+                    pyautogui.hotkey("ctrl", "v")
+                    pyautogui.press("enter")
+                    if old_clip:
+                        time.sleep(0.08)
+                        try:
+                            pyperclip.copy(old_clip)
+                        except Exception:
+                            pass
+                    return
+            except Exception:
+                pass
+        open_url_in_browser(url, default_browser)
+
     # ------------------------------------------------------------------ Playback
-    def play_query(self, query: str, req_id: str = "", default_browser: str = "brave") -> dict[str, Any]:
-        """Search YouTube and immediately start playing the first valid result in background."""
+    def play_query(
+        self,
+        query: str,
+        req_id: str = "",
+        default_browser: str = "brave",
+        on_status: Callable[[str], None] | None = None,
+        cancel_ev: threading.Event | None = None,
+        open_browser_process: bool = True,
+        emit_state: bool = True,
+    ) -> dict[str, Any]:
+        """Show opening YouTube -> searching for song -> playing the top result in browser."""
         clean_q = (query or "").strip()[:_MAX_QUERY_LEN]
         if not clean_q:
             return {"ok": False, "error": "Empty music query."}
 
-        # Duplicate suppression: if identical query is already actively playing, keep it going
-        with self._lock:
-            if self._playing and self._last_query.lower() == clean_q.lower() and not self._paused:
-                return {
-                    "ok": True,
-                    "title": self._current_title,
-                    "channel": self._current_artist,
-                    "url": self._current_url,
-                    "cached": True,
-                    "mode": "already_playing",
-                }
+        def _say_step(msg: str) -> None:
+            if on_status:
+                try:
+                    on_status(msg)
+                except Exception:
+                    pass
 
+        search_tab_opened = False
+        if open_browser_process:
+            _say_step("Opening YouTube...")
+            search_url = f"https://www.youtube.com/results?search_query={quote_plus(clean_q)}"
+            try:
+                open_url_in_browser(search_url, default_browser)
+                search_tab_opened = True
+            except Exception:
+                pass
+
+        if cancel_ev and cancel_ev.is_set():
+            return {"ok": False, "error": "Cancelled."}
+
+        _say_step(f"Searching YouTube for '{clean_q}'...")
         try:
             results = self.search(clean_q, max_results=4, req_id=req_id)
         except Exception as e:
             return {"ok": False, "error": f"YouTube search failed: {e}"}
+
+        if cancel_ev and cancel_ev.is_set():
+            return {"ok": False, "error": "Cancelled."}
+
         if not results:
+            if search_tab_opened:
+                return {
+                    "ok": True,
+                    "title": clean_q,
+                    "channel": "YouTube",
+                    "url": f"https://www.youtube.com/results?search_query={quote_plus(clean_q)}",
+                    "mode": "browser_search",
+                }
             return {"ok": False, "error": f"No playable YouTube results found for '{clean_q}'."}
 
         with self._lock:
             self._last_results = results
             self._last_query = clean_q
             self._result_idx = 0
+
+        if open_browser_process:
+            first = results[0]
+            if not _is_safe_youtube_url(first["watch_url"]):
+                return {"ok": False, "error": "Blocked unsafe YouTube playback URL."}
+            _say_step(f"Playing '{first['title']}' on YouTube...")
+            self._open_or_navigate_youtube(first["watch_url"], default_browser=default_browser, reuse_search_tab=search_tab_opened)
+            with self._lock:
+                self._current_title = first["title"]
+                self._current_artist = first["channel"]
+                self._current_url = first["watch_url"]
+                self._playing = True
+                self._paused = False
+            if emit_state:
+                self._emit_state()
+            return {
+                "ok": True,
+                "title": first["title"],
+                "channel": first["channel"],
+                "url": first["watch_url"],
+                "mode": "browser_youtube",
+                "index": 0,
+            }
 
         return self._start_from_index(0, req_id=req_id, default_browser=default_browser)
 

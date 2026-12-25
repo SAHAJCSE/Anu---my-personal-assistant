@@ -29,8 +29,105 @@ _UIA_ControlTypePropertyId = 30003
 _UIA_TabItemControlTypeId = 50019
 _UIA_ButtonControlTypeId = 50000
 _UIA_InvokePatternId = 10000
+_UIA_SelectionItemPatternId = 10010
 _TreeScope_Children = 2
 _TreeScope_Descendants = 4
+
+_REUSE_URL_HINTS: dict[str, tuple[str, ...]] = {
+    "mail.google.com": ("gmail", "inbox -", "sent mail -", "drafts -"),
+    "calendar.google.com": ("google calendar",),
+    "drive.google.com": ("google drive", "my drive", "shared with me"),
+    "to-do.live.com": ("microsoft to do", "to do"),
+    "to-do.office.com": ("microsoft to do", "to do"),
+    "todo.microsoft.com": ("microsoft to do", "to do"),
+}
+
+
+def focus_existing_url_tab(url: str) -> dict[str, Any] | None:
+    """If an existing browser tab matches a root app URL (Gmail/Calendar/Drive/ToDo), focus it instead of opening duplicates."""
+    if not sys.platform.startswith("win"):
+        return None
+    from urllib.parse import urlparse
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    hints = _REUSE_URL_HINTS.get(host)
+    if not hints:
+        return None
+    # Do not reuse if opening an explicit compose/deep view
+    if parsed.query or (parsed.path and parsed.path not in ("/", "/mail/", "/mail/u/0/", "/u/0/", "/drive/my-drive")):
+        return None
+
+    user32 = ctypes.windll.user32
+    my_pid = os.getpid()
+    browser_wins: list[tuple[int, str, str]] = []
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lp):
+        if user32.IsWindowVisible(hwnd):
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value != my_pid:
+                title = _window_title(hwnd)
+                _, bname = _split_browser_title(title)
+                if bname:
+                    browser_wins.append((int(hwnd), title, bname))
+        return True
+
+    user32.EnumWindows(EnumProc(_cb), 0)
+    if not browser_wins:
+        return None
+
+    # 1. Fast win-title check if that tab is already active in any browser window
+    for hwnd, title, bname in browser_wins:
+        low = title.lower()
+        if any(h in low for h in hints):
+            from .tools.gui import _force_foreground
+            _force_foreground(hwnd)
+            return {"ok": True, "browser": bname, "tab_title": title, "hwnd": hwnd}
+
+    # 2. UIA scan across open browser TabItems (Brave / Chrome / Edge)
+    for hwnd, _title, bname in browser_wins[:3]:
+        if bname not in ("brave", "chrome", "edge"):
+            continue
+        import comtypes
+        import comtypes.client
+        comtypes.CoInitialize()
+        try:
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=uia_mod.IUIAutomation
+            )
+            el = uia.ElementFromHandle(hwnd)
+            if not el:
+                continue
+            cond = uia.CreatePropertyCondition(_UIA_ControlTypePropertyId, _UIA_TabItemControlTypeId)
+            tabs = el.FindAll(_TreeScope_Descendants, cond)
+            if not tabs:
+                continue
+            for i in range(tabs.Length):
+                tab = tabs.GetElement(i)
+                tname = _clean_uia_tab_name(tab.CurrentName)
+                tlow = tname.lower()
+                if any(h in tlow for h in hints):
+                    try:
+                        pat = tab.GetCurrentPattern(_UIA_SelectionItemPatternId)
+                        if pat:
+                            pat.QueryInterface(uia_mod.IUIAutomationSelectionItemPattern).Select()
+                    except Exception:
+                        pass
+                    from .tools.gui import _force_foreground
+                    _force_foreground(hwnd)
+                    return {"ok": True, "browser": bname, "tab_title": tname, "hwnd": hwnd}
+        except Exception:
+            pass
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+    return None
 
 
 @dataclass(frozen=True)

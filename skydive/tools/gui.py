@@ -158,12 +158,32 @@ def _force_foreground(hwnd: int) -> None:
 
 
 def _map_coords(x: int, y: int) -> tuple[int, int]:
-    if not _LAST_SCREEN:
-        return max(2, int(x)), max(2, int(y))
-    sw, sh, iw, ih = _LAST_SCREEN
-    sx = int(round(x * sw / max(1, iw)))
-    sy = int(round(y * sh / max(1, ih)))
-    return max(2, min(sw - 3, sx)), max(2, min(sh - 3, sy))
+    """Map normalized [0..1000] (or raw image/screen) coordinates into DPI-aware physical pixels."""
+    _ensure_dpi_aware()
+    if _LAST_SCREEN:
+        if len(_LAST_SCREEN) >= 6:
+            vx, vy, sw, sh, iw, ih = _LAST_SCREEN[:6]
+        else:
+            vx, vy = 0, 0
+            sw, sh, iw, ih = _LAST_SCREEN[:4]
+    else:
+        vx, vy = 0, 0
+        try:
+            u = ctypes.windll.user32
+            sw = int(u.GetSystemMetrics(0)) or 1920
+            sh = int(u.GetSystemMetrics(1)) or 1080
+        except Exception:
+            sw, sh = 1920, 1080
+        iw, ih = 1000, 1000
+
+    ix, iy = int(x), int(y)
+    # If normalized 0..1000 was configured (iw==1000, ih==1000) but caller explicitly passed raw >1000 pixels:
+    if iw == 1000 and ih == 1000 and (ix > 1000 or iy > 1000):
+        sx, sy = vx + ix, vy + iy
+    else:
+        sx = vx + int(round(ix * sw / max(1, iw)))
+        sy = vy + int(round(iy * sh / max(1, ih)))
+    return max(vx + 2, min(vx + sw - 3, sx)), max(vy + 2, min(vy + sh - 3, sy))
 
 
 def _norm_key(k: str) -> str:
@@ -205,6 +225,15 @@ _SITE_SHORTCUTS = {
     "spotify": "https://open.spotify.com",
     "gmail": "https://mail.google.com",
     "mail": "https://mail.google.com",
+    "google calendar": "https://calendar.google.com",
+    "gcalendar": "https://calendar.google.com",
+    "calendar": "https://calendar.google.com",
+    "google drive": "https://drive.google.com",
+    "gdrive": "https://drive.google.com",
+    "drive": "https://drive.google.com",
+    "microsoft to do": "https://to-do.live.com",
+    "ms todo": "https://to-do.live.com",
+    "to do": "https://to-do.live.com",
     "linkedin": "https://www.linkedin.com",
     "claude": "https://claude.ai/new",
     "ai studio": "https://aistudio.google.com/apps",
@@ -259,24 +288,26 @@ def fetch_leetcode_potd() -> tuple[str, str]:
 
 
 def _draw_coord_ruler(img):
-    """Draw lightweight 200px coordinate ticks along top/left edges so Gemini clicks accurately on try 1."""
+    """Draw lightweight 0..1000 normalized coordinate ticks along top/left edges so Gemini clicks accurately."""
     from PIL import ImageDraw
     draw = ImageDraw.Draw(img)
     w, h = img.size
-    for x in range(0, w, 200):
+    for val in (0, 200, 400, 600, 800, 1000):
+        x = min(w - 1, int(round(val * w / 1000.0)))
         draw.line([(x, 0), (x, 12)], fill=(255, 60, 60), width=1)
-        if x > 0:
-            draw.rectangle([x + 2, 1, x + 36, 13], fill=(0, 0, 0))
-            draw.text((x + 4, 2), str(x), fill=(255, 255, 100))
-    for y in range(0, h, 200):
+        if 0 < val < 1000:
+            draw.rectangle([x + 2, 1, min(w - 1, x + 32), 13], fill=(0, 0, 0))
+            draw.text((x + 4, 2), str(val), fill=(255, 255, 100))
+    for val in (0, 200, 400, 600, 800, 1000):
+        y = min(h - 1, int(round(val * h / 1000.0)))
         draw.line([(0, y), (12, y)], fill=(255, 60, 60), width=1)
-        if y > 0:
-            draw.rectangle([1, y + 2, 34, y + 14], fill=(0, 0, 0))
-            draw.text((3, y + 3), str(y), fill=(255, 255, 100))
+        if 0 < val < 1000:
+            draw.rectangle([1, y + 2, 30, min(h - 1, y + 14)], fill=(0, 0, 0))
+            draw.text((3, y + 3), str(val), fill=(255, 255, 100))
     return img
 
 
-@tool("see_screen", "Capture a fast live screenshot with 200px coordinate ticks along top/left edges for accurate clicking.")
+@tool("see_screen", "Capture a live screenshot with 0..1000 normalized coordinate ticks for accurate click_at clicking.")
 def see_screen(ctx) -> str:
     global _LAST_SCREEN
     _ensure_dpi_aware()
@@ -287,17 +318,17 @@ def see_screen(ctx) -> str:
         return f"ERROR: missing screen capture dependency ({e}). Run: pip install mss pillow"
 
     with mss.MSS() as sct:
-        mon = sct.monitors[1]
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
         shot = sct.grab(mon)
         img = Image.frombytes("RGB", shot.size, shot.rgb)
 
+    vx, vy = int(mon.get("left", 0)), int(mon.get("top", 0))
     sw, sh = img.size
     max_w = 1280
     if sw > max_w:
         nh = int(round(sh * max_w / sw))
         img = img.resize((max_w, nh), Image.Resampling.BILINEAR)
-    iw, ih = img.size
-    _LAST_SCREEN = (sw, sh, iw, ih)
+    _LAST_SCREEN = (vx, vy, sw, sh, 1000, 1000)
     img = _draw_coord_ruler(img)
 
     buf = io.BytesIO()
@@ -306,13 +337,13 @@ def see_screen(ctx) -> str:
     active = _active_window_title() or "unknown"
     wins = ", ".join(t[:32] for _, t in _list_windows()[:8])
     return (
-        f"Screenshot captured ({iw}x{ih} px with 200px ruler ticks on top/left edges). "
-        f"ACTIVE WINDOW (work on this window): '{active}'. Open windows: [{wins}]. "
-        f"Pass click_at coordinates in pixels of this {iw}x{ih} image."
+        f"Screenshot captured (normalized coordinate grid 0..1000 horizontally and vertically, "
+        f"screen {sw}x{sh} px). ACTIVE WINDOW: '{active}'. Open windows: [{wins}]. "
+        f"Pass click_at(x, y) using NORMALIZED 0..1000 coordinates (0=left/top edge, 1000=right/bottom edge)."
     )
 
 
-@tool("click_at", "Move the mouse to (x, y) from see_screen and click.",
+@tool("click_at", "Move the mouse to normalized screen coordinates (x, y in 0..1000, where (0,0) is top-left and (1000,1000) is bottom-right) and click.",
       {"x": {"type": "integer"}, "y": {"type": "integer"},
        "button": {"type": "string", "enum": ["left", "right", "middle"]},
        "clicks": {"type": "integer"}}, ["x", "y"])
@@ -327,7 +358,8 @@ def click_at(ctx, x: int, y: int, button: str = "left", clicks: int = 1) -> str:
     res = mouse_engine.click(sx, sy, button=button, clicks=clicks)
     if not res.get("ok"):
         return f"ERROR: {res.get('error', 'mouse click failed')}"
-    return f"Clicked {button} x{clicks} at ({res['x']}, {res['y']}) on '{_active_window_title()}'"
+    time.sleep(0.06)
+    return f"Clicked {button} x{clicks} at ({res['x']}, {res['y']}) [norm {x},{y}] on '{_active_window_title()}'"
 
 
 @tool("click_ui_element", "Find and physically click a visible UI element by accessible name (button, link, search box, menu item) using Windows UI Automation without needing a screenshot.",

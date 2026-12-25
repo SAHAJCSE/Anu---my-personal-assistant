@@ -85,6 +85,7 @@ def load_all() -> None:
     for mod in (
         "desktop", "files", "shell", "tasks", "github", "memory_tools",
         "devtools", "gui", "math_tools", "system_tools", "whatsapp_tools", "email_tools",
+        "integrations_tools",
     ):
         importlib.import_module(f"skydive.tools.{mod}")
 

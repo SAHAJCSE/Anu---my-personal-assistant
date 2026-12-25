@@ -2,7 +2,7 @@
 """SKYDIVE - personal AI operating companion.
 
   python main.py            text chat
-  python main.py --topbar   floating top-bar UI with cute girl voice (fast startup)
+  python main.py --topbar   floating top-bar UI with fast STT & captions (fast startup)
   python main.py --voice    voice mode (needs requirements-voice.txt)
   python main.py --doctor   check setup + API key
 """

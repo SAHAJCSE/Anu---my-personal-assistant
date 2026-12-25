@@ -110,7 +110,7 @@ class Settings:
     anthropic_api_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", ""))
     anthropic_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_ANTHROPIC_MODEL", "claude-sonnet-5-5"))
 
-    max_tokens: int = 600
+    max_tokens: int = 2048
     max_tool_steps: int = 12
     history_messages: int = 16
     data_dir: Path = field(default_factory=lambda: Path(os.getenv("SKYDIVE_DATA_DIR", ROOT / "data")))
@@ -123,6 +123,9 @@ class Settings:
     github_user: str = field(default_factory=lambda: os.getenv("GITHUB_USER", "SAHAJCSE"))
     github_token: str = field(default_factory=lambda: os.getenv("GITHUB_TOKEN", ""))
     whisper_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_WHISPER_MODEL", "base"))
+    live_model: str = field(default_factory=lambda: os.getenv("SKYDIVE_LIVE_MODEL", "gemini-4-live"))
+    live_voice: str = field(default_factory=lambda: os.getenv("SKYDIVE_LIVE_VOICE", "Aoede"))
+    live_mode: bool = field(default_factory=lambda: os.getenv("SKYDIVE_LIVE_MODE", "false").lower() == "true")
     tts_voice: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_VOICE", "en-US-AnaNeural"))
     tts_pitch: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_PITCH", "+4Hz"))
     tts_rate: str = field(default_factory=lambda: os.getenv("SKYDIVE_TTS_RATE", "+100%"))

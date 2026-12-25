@@ -1,6 +1,8 @@
 """Persistent memory in a local SQLite file: facts, projects, tasks, reminders, chat log."""
 from __future__ import annotations
 
+from datetime import datetime
+import json
 import re
 import sqlite3
 import threading
@@ -55,6 +57,14 @@ CREATE TABLE IF NOT EXISTS reminders(
   id INTEGER PRIMARY KEY, text TEXT NOT NULL, due_ts REAL NOT NULL, fired INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_log(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL,
+  user_msg TEXT NOT NULL,
+  actions_json TEXT NOT NULL DEFAULT '[]',
+  reply_msg TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'completed',
+  provider TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -189,6 +199,97 @@ class Memory:
 
     def recent_messages(self, n: int = 6) -> list[dict]:
         return list(reversed(self._rows("SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (n,))))
+
+    # ---- committed history log (user prompt + executed actions + reply)
+    def log_activity(
+        self,
+        user_msg: str,
+        actions: list[str] | None = None,
+        reply_msg: str = "",
+        status: str = "completed",
+        provider: str = "",
+    ) -> int:
+        safe_user = redact_secrets((user_msg or "").strip()[:2000])
+        safe_reply = redact_secrets((reply_msg or "").strip()[:4000])
+        safe_actions = [redact_secrets(str(a).strip()[:200]) for a in (actions or []) if str(a).strip()]
+        cur = self._exec(
+            "INSERT INTO activity_log(ts, user_msg, actions_json, reply_msg, status, provider) VALUES(?,?,?,?,?,?)",
+            (time.time(), safe_user, json.dumps(safe_actions), safe_reply, status or "completed", provider or ""),
+        )
+        return int(cur.lastrowid or 0)
+
+    def history_entries(self, limit: int = 80) -> list[dict]:
+        lim = max(1, min(300, int(limit)))
+        act_rows = list(reversed(self._rows(
+            "SELECT id, ts, user_msg, actions_json, reply_msg, status, provider FROM activity_log ORDER BY id DESC LIMIT ?",
+            (lim,),
+        )))
+        entries: list[dict] = []
+        earliest_act_ts = float(act_rows[0]["ts"]) if act_rows else float("inf")
+        for r in act_rows:
+            try:
+                acts = json.loads(r.get("actions_json") or "[]")
+                if not isinstance(acts, list):
+                    acts = []
+            except Exception:
+                acts = []
+            ts = float(r["ts"])
+            entries.append({
+                "id": r["id"],
+                "ts": ts,
+                "time_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                "user_msg": r["user_msg"],
+                "actions": [str(a) for a in acts],
+                "reply_msg": r["reply_msg"],
+                "status": r.get("status") or "completed",
+                "provider": r.get("provider") or "",
+            })
+
+        # Pair older legacy `messages` turns before the first activity_log record so prior history is browsable too.
+        if len(entries) < lim:
+            need = lim - len(entries)
+            msg_rows = list(reversed(self._rows(
+                "SELECT id, ts, role, content FROM messages WHERE ts < ? ORDER BY id DESC LIMIT ?",
+                (earliest_act_ts, need * 2 + 4),
+            )))
+            legacy: list[dict] = []
+            pending_user: dict | None = None
+            for mr in msg_rows:
+                role = (mr.get("role") or "").lower()
+                ts = float(mr.get("ts") or 0)
+                if role == "user":
+                    if pending_user is not None:
+                        legacy.append(pending_user)
+                    pending_user = {
+                        "id": f"m{mr['id']}",
+                        "ts": ts,
+                        "time_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                        "user_msg": mr.get("content") or "",
+                        "actions": [],
+                        "reply_msg": "",
+                        "status": "committed",
+                        "provider": "history",
+                    }
+                elif role == "assistant":
+                    if pending_user is not None:
+                        pending_user["reply_msg"] = mr.get("content") or ""
+                        legacy.append(pending_user)
+                        pending_user = None
+                    else:
+                        legacy.append({
+                            "id": f"m{mr['id']}",
+                            "ts": ts,
+                            "time_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                            "user_msg": "(voice / session turn)",
+                            "actions": [],
+                            "reply_msg": mr.get("content") or "",
+                            "status": "committed",
+                            "provider": "history",
+                        })
+            if pending_user is not None:
+                legacy.append(pending_user)
+            entries = (legacy[-need:] if len(legacy) > need else legacy) + entries
+        return entries[-lim:]
 
     # ---- meta
     def get_meta(self, key: str) -> str | None:

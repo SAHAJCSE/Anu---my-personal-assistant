@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -23,10 +25,13 @@ _START_APPS_CACHE_FILE = Path(__file__).resolve().parent.parent.parent / "data" 
 _COMMON_ALIASES = {
     "vs code": "vscode",
     "visual studio code": "vscode",
+    "code": "vscode",
     "brave browser": "brave",
     "google chrome": "chrome",
+    "chrome.exe": "chrome",
     "edge": "msedge",
     "microsoft edge": "msedge",
+    "msedge.exe": "msedge",
     "file explorer": "files",
     "explorer": "files",
     "settings": "ms-settings:",
@@ -39,6 +44,54 @@ _COMMON_ALIASES = {
     "powershell": "powershell",
     "calc": "calculator",
 }
+
+_APP_OPEN_LOCK = threading.Lock()
+_RECENT_APP_OPENS: dict[str, float] = {}
+_APP_WINDOW_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "chrome": (" - google chrome",),
+    "brave": (" - brave",),
+    "msedge": (" - microsoft\u200b edge", " - microsoft edge"),
+}
+
+
+def normalize_app_key(name: str) -> str:
+    low = " ".join((name or "").strip().lower().split())
+    if low.endswith(".exe") and "/" not in low and "\\" not in low:
+        low = low[:-4]
+    return _COMMON_ALIASES.get(low, low)
+
+
+def acquire_app_launch_slot(name: str, cooldown: float = 6.0) -> tuple[bool, str]:
+    """Serialize desktop app launches and suppress duplicate triggers inside cooldown seconds."""
+    canon = normalize_app_key(name)
+    if not canon:
+        return True, ""
+    now = time.monotonic()
+    with _APP_OPEN_LOCK:
+        if cooldown > 0:
+            last = _RECENT_APP_OPENS.get(canon, 0.0)
+            if (now - last) < cooldown:
+                return False, canon
+        _RECENT_APP_OPENS[canon] = now
+    return True, canon
+
+
+def focus_existing_app_window(canon: str) -> str | None:
+    """If an existing top-level window for a single-instance browser app is open on Windows, focus it once."""
+    suffixes = _APP_WINDOW_SUFFIXES.get(normalize_app_key(canon))
+    if not suffixes or not sys.platform.startswith("win"):
+        return None
+    try:
+        from . import gui as _gui
+        _gui._ensure_dpi_aware()
+        for hwnd, title in _gui._enum_windows():
+            low = title.lower()
+            if any(low.endswith(sfx) for sfx in suffixes):
+                _gui._force_foreground(hwnd)
+                return title
+    except Exception:
+        pass
+    return None
 
 
 def _os_key() -> str:
@@ -134,26 +187,76 @@ _BROWSER_PATHS = {
 }
 
 
+_BROWSER_EXE_CACHE: dict[str, str] = {}
+_URL_OPEN_LOCK = threading.Lock()
+_RECENT_URL_OPENS: dict[str, float] = {}
+
+
 def find_browser_exe(browser: str = "") -> str | None:
     b = (browser or "brave").strip().lower()
     if b == "edge":
         b = "msedge"
+    if b in _BROWSER_EXE_CACHE:
+        return _BROWSER_EXE_CACHE[b]
     exe = shutil.which(b)
     if exe:
+        _BROWSER_EXE_CACHE[b] = exe
         return exe
     for p in _BROWSER_PATHS.get(b, []):
         if p and Path(p).exists():
+            _BROWSER_EXE_CACHE[b] = p
             return p
     return None
 
 
-def open_url_in_browser(url: str, browser: str = "brave") -> str:
-    """Open URL in a new tab of the preferred browser (Brave by default)."""
+def _norm_open_url(url: str) -> str:
+    raw = (url or "").strip()
+    p = urlparse(raw)
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (p.path or "").rstrip("/")
+    return f"{p.scheme.lower()}://{host}{path}" + (f"?{p.query}" if p.query else "")
+
+
+def open_url_in_browser(
+    url: str,
+    browser: str = "brave",
+    reuse_existing: bool = True,
+    new_window: bool = False,
+    cooldown: float = 6.0,
+) -> str:
+    """Open URL once in preferred browser, reusing existing matching app tabs & preventing duplicate bursts."""
+    norm = _norm_open_url(url)
+    now = time.monotonic()
+
+    if not new_window and reuse_existing and sys.platform.startswith("win"):
+        try:
+            from ..tab_control import focus_existing_url_tab
+            reused = focus_existing_url_tab(url)
+            if reused:
+                with _URL_OPEN_LOCK:
+                    _RECENT_URL_OPENS[norm] = now
+                return f"{reused.get('browser') or browser or 'brave'} (focused existing tab)"
+        except Exception:
+            pass
+
+    if not new_window and cooldown > 0:
+        with _URL_OPEN_LOCK:
+            last = _RECENT_URL_OPENS.get(norm, 0.0)
+            if (now - last) < cooldown:
+                return f"{browser or 'brave'} (already opened)"
+            _RECENT_URL_OPENS[norm] = now
+    elif new_window:
+        with _URL_OPEN_LOCK:
+            _RECENT_URL_OPENS[norm] = now
+
     if sys.platform.startswith("win"):
         exe = find_browser_exe(browser)
         if exe:
-            subprocess.Popen([exe, url])
-            return browser or "brave"
+            args = [exe, "--new-window", url] if new_window else [exe, url]
+            subprocess.Popen(args)
+            return f"{browser or 'brave'} (new window)" if new_window else (browser or "brave")
     webbrowser.open_new_tab(url)
     return "default browser"
 
@@ -207,9 +310,9 @@ def _bin_ok(name: str) -> bool:
     return base not in DESTRUCTIVE_BINARIES
 
 
-@tool("open_app", "Launch any installed application by name (e.g. Chrome, Brave, Spotify, WhatsApp, Discord, VS Code, Settings, Word, Excel, Calculator).",
+@tool("open_app", "Launch or focus an installed application ONCE by name (e.g. Chrome, Brave, Spotify, WhatsApp, Discord, VS Code, Settings, Word, Excel, Calculator).",
       {"name": {"type": "string"}}, ["name"])
-def open_app(ctx, name: str) -> str:
+def open_app(ctx, name: str, cooldown: float = 6.0) -> str:
     raw = name.strip()
     if not raw or SHELL_OPERATORS.search(raw) or len(raw) > 120:
         return f"ERROR: '{name}' is not in the allow-list"
@@ -218,53 +321,57 @@ def open_app(ctx, name: str) -> str:
         return f"ERROR: '{name}' is not in the allow-list (blocked for safety)"
 
     apps = load_apps(ctx)
-    key = _COMMON_ALIASES.get(low, low)
+    key = normalize_app_key(low)
     k = _os_key()
+
+    def _run_once(confirm_key: str, confirm_desc: str, label: str, launcher) -> str:
+        if not ctx.gate.confirm(confirm_key, confirm_desc):
+            return "DENIED by user"
+        allowed, canon = acquire_app_launch_slot(key, cooldown=cooldown)
+        if not allowed:
+            return f"{label} already opened recently — do not launch again."
+        focused = focus_existing_app_window(canon)
+        if focused:
+            return f"Focused {label}"
+        launcher()
+        return f"Launched {label}"
 
     # 1. Configured alias in config/apps.yaml
     entry = apps.get(key)
     if entry:
         target = str(entry.get(k) or "").strip()
         if target and not SHELL_OPERATORS.search(target) and _bin_ok(target):
-            if not ctx.gate.confirm(f"open_app:{key}", f"launch the app '{raw}'"):
-                return "DENIED by user"
-            if k == "windows":
-                exe_t = shutil.which(target) or shutil.which(f"{target}.exe")
-                if exe_t:
-                    subprocess.Popen([exe_t])
+            def _launch_alias():
+                if k == "windows":
+                    exe_t = shutil.which(target) or shutil.which(f"{target}.exe") or find_browser_exe(key)
+                    if exe_t:
+                        subprocess.Popen([exe_t])
+                    else:
+                        subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                elif k == "mac":
+                    subprocess.Popen(["open", "-a", target])
                 else:
-                    subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            elif k == "mac":
-                subprocess.Popen(["open", "-a", target])
-            else:
-                subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return f"Launched {raw}"
+                    subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return _run_once(f"open_app:{key}", f"launch the app '{raw}'", raw, _launch_alias)
 
     if k != "windows":
         return f"ERROR: '{name}' is not in the allow-list. Available: {', '.join(apps)}"
 
     # 2. Windows ms-settings: URI alias
     if key.startswith("ms-settings:"):
-        if not ctx.gate.confirm("open_app:settings", "open Windows Settings"):
-            return "DENIED by user"
-        os.startfile(key)  # type: ignore[attr-defined]
-        return "Launched Settings"
+        return _run_once("open_app:settings", "open Windows Settings", "Settings",
+                         lambda: os.startfile(key))  # type: ignore[attr-defined]
 
     # 3. Direct executable in PATH
-    exe = shutil.which(raw) or shutil.which(key) or shutil.which(f"{raw}.exe")
+    exe = shutil.which(raw) or shutil.which(key) or shutil.which(f"{raw}.exe") or find_browser_exe(key)
     if exe:
-        if not ctx.gate.confirm(f"open_app:{low}", f"launch '{raw}'"):
-            return "DENIED by user"
-        subprocess.Popen([exe])
-        return f"Launched {raw}"
+        return _run_once(f"open_app:{low}", f"launch '{raw}'", raw, lambda: subprocess.Popen([exe]))
 
     # 4. Start Menu shortcut (.lnk)
     lnk = _find_start_menu_shortcut(raw)
     if lnk:
-        if not ctx.gate.confirm(f"open_app:{low}", f"launch '{lnk.stem}'"):
-            return "DENIED by user"
-        os.startfile(str(lnk))  # type: ignore[attr-defined]
-        return f"Launched {lnk.stem}"
+        return _run_once(f"open_app:{low}", f"launch '{lnk.stem}'", lnk.stem,
+                         lambda: os.startfile(str(lnk)))  # type: ignore[attr-defined]
 
     # 5. Installed UWP / Windows Store / Start apps (Get-StartApps)
     start_apps = _get_windows_start_apps()
@@ -273,15 +380,19 @@ def open_app(ctx, name: str) -> str:
     ]
     if matches:
         best = sorted(matches, key=lambda a: len(a["name"]))[0]
-        if not ctx.gate.confirm(f"open_app:{low}", f"launch '{best['name']}'"):
-            return "DENIED by user"
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{best['id']}"])
-        return f"Launched {best['name']}"
+        return _run_once(f"open_app:{low}", f"launch '{best['name']}'", best["name"],
+                         lambda: subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{best['id']}"]))
 
     # 6. Safe single-token fallback via Windows `start`
     if re.fullmatch(r"[A-Za-z0-9._-]+", raw):
         if not ctx.gate.confirm(f"open_app:{low}", f"launch '{raw}'"):
             return "DENIED by user"
+        allowed, canon = acquire_app_launch_slot(key, cooldown=cooldown)
+        if not allowed:
+            return f"{raw} already opened recently — do not launch again."
+        focused = focus_existing_app_window(canon)
+        if focused:
+            return f"Focused {raw}"
         subprocess.Popen(["cmd", "/c", "start", "", raw], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return f"Tried launching {raw}"
 
